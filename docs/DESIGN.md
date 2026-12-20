@@ -10,6 +10,35 @@ from the project owner. Everything after that is the design as built.
 
 ## 1. Decisions I would challenge
 
+"The brief" is the plan the project started from. It made six design
+decisions, which this document cites by number:
+
+1. **Immutable chunks named by their content.** Table data is columnar and
+   cut into chunks. A chunk's name is the hash of its bytes. Chunks are
+   never edited. A client checks every chunk against its name before
+   using it.
+2. **One manifest per version.** It lists the chunk names that make up
+   the table at that version, with each chunk's row count and its
+   smallest and largest value per column. A change makes new chunks and
+   a new manifest; unchanged chunks are reused.
+3. **One mutable thing: the head.** A small signed record of the version
+   number and the manifest's hash.
+4. **Three roles.** The origin always holds every chunk of every kept
+   version; it is the safety net, not the main path. The coordinator
+   orders writes and signs the head (a write names the version it was
+   based on and is refused if that is stale), and is the directory of
+   which client holds which chunk; it never handles chunk data. Clients
+   run queries on their own compute, fetch chunks from other clients
+   first and from the origin as a fallback, offer every chunk they keep
+   to others, and evict unreferenced and well-replicated chunks first.
+5. **Sync.** A new head spreads from client to client (push) and is
+   checked before each query (pull). Every query runs on exactly one
+   version. Old chunks stay valid for queries under way and are evicted
+   later. No message tells anyone to throw data away.
+6. **Three conversations.** Client to directory, "who has X" (tiny);
+   client to client, "send X" (bulk); client to client, "the head is
+   version N" (tiny).
+
 Each of these is built **as the brief says** (so the first experiment tested
 the brief's design, not mine). Where the alternative is cheap it is behind a
 switch so the cost of the decision can be measured, not argued.

@@ -100,7 +100,9 @@ negative result is a valid outcome and a welcome contribution.
 | `crates/chorusdb` | The `chorusdb` program: the commands and the HTTP door. |
 | `crates/engine`, `crates/experiments` | The tiny query engine and the simulated experiments behind `docs/RESULTS.md`. |
 | `examples`, `benchmarks` | Checks and measurements with real DuckDB and Polars. |
-| `docs` | Design, usage, results, plans, research notes, charts, diagrams. |
+| `python` | The Python helper (`chorusdb.join`, `chorusdb.local`) and its check. |
+| `results` | The raw files behind every table and chart. |
+| `docs` | Design, usage, benchmarks, results, charts, diagrams. |
 
 ## Licence
 

@@ -34,8 +34,9 @@ does not comply with all requirements of the TPC-H Benchmark.</sub>
   client.** The far origin sends the data once, whatever the number of
   clients.
 - **A client that joins after another has read the data waits 3.5 to
-  4 s** (11 s when nineteen join at once on this machine), against 50 s
-  for the first reader and 2.5 s from its own disk (3.2).
+  4 s** (11 s when nineteen join within 20 seconds on this machine),
+  against 50 s for the first reader and 2.3 to 2.7 s from its own disk
+  (3.2).
 - **Sharing is the whole effect.** The same nodes with sharing switched
   off wait 50, 208 and 871 s at 1, 5 and 20 clients: worse than no node
   at all (3.3).
@@ -71,9 +72,8 @@ Looked at and left out:
 - **H2O.ai db-benchmark** (group-by and join on one in-memory table). It
   measures the engine with the data already in memory, so the way the
   bytes arrive plays no part.
-- **Anything by Perplexity.** The owner mentioned it. We found no
-  analytics benchmark published by Perplexity; we read the mention as
-  Polars, whose own benchmark (PDS-H) has the same source as Orders-22.
+- **Polars' own benchmark (PDS-H).** It has the same source as
+  Orders-22, so it would repeat that workload.
 
 **No recognised benchmark varies the number of clients.** TPC-H has a
 throughput test with a few query streams against one server, and
@@ -83,8 +83,8 @@ clients is therefore **our own design, run on standard questions and
 data**. Its closest relatives are the charts peer-to-peer delivery systems
 publish: time to fetch against number of machines, and the share of bytes
 that came from other machines instead of the source. Both are reported
-here. The research behind these choices, with sources, is in
-[research/standard-benchmarks.md](research/standard-benchmarks.md).
+here. ClickBench's sentence is from the README of its repository,
+<https://github.com/ClickHouse/ClickBench>.
 
 ## 2. How it was run
 
@@ -230,7 +230,7 @@ does not comply with all requirements of the TPC-H Benchmark.</sub>
   other.
 - **With the plain web server, having been there first helps nobody.**
   Every later client downloads its own copy.
-- **11 s with 19 clients joining at once** is this machine again (see
+- **11 s with 19 clients joining within 20 seconds** is this machine again (see
   3.1): the same 20 clients need 5.6 s with the files on their own disk.
 
 ### 3.3 The same program with sharing switched off
@@ -513,8 +513,8 @@ does not comply with all requirements of the TPC-H Benchmark.</sub>
   against them is not more speed: it needs no extra server, and every
   block is checked against what the publisher signed, whoever passed it
   on. Neither of those two claims is measured here.
-- **50 clients were not run.** The project's first plan asked for 1 to
-  50; this machine cannot hold 50 DuckDB processes. The simulator runs
+- **50 clients were not run.** This machine cannot hold 50 DuckDB
+  processes. The simulator runs
   go to 500 clients ([RESULTS.md](RESULTS.md)), with the project's own
   small engine instead of DuckDB.
 - **The pattern of arrival is ours.** Clients join within 20 seconds and
@@ -541,9 +541,11 @@ bar above. With ChorusDB in front, the best possible result is that
 engine's own time; everything ChorusDB adds is the time to fetch.
 
 For scale, these are published ClickBench results for DuckDB itself, on
-all 100 million rows and a 16-core machine (run dated 2026-12-12, sums
-over the 43 questions; source and method in
-[research/standard-benchmarks.md](research/standard-benchmarks.md)):
+all 100 million rows and a 16-core machine (run dated 2026-12-12; the
+sums over the 43 questions are ours, from the result files
+`duckdb-parquet-partitioned/results/20261212/c6a.4xlarge.json` and
+`duckdb-datalake-partitioned/results/20261212/c6a.4xlarge.json` in the
+[ClickBench repository](https://github.com/ClickHouse/ClickBench)):
 
 | DuckDB entry | First run of each question | Best later run |
 |---|---:|---:|
@@ -558,7 +560,7 @@ machine's own disk is the slower of the two). ClickBench's own
 maintainers report that when their machines moved to another continent
 than the bucket, the entries that read from S3 became 3.8 to 30 times
 slower, and that they solved it by copying the bucket into the new
-region.
+region (`lib/dataset-bucket.sh` in the same repository).
 
 **So the things ChorusDB competes with are not engines.** They are the
 other ways of getting far data near its readers: a copy of the data in
@@ -596,9 +598,10 @@ says where ChorusDB stands among them.
    the same saving at the far end as a swarm with its own origin (3.7),
    as long as someone says "busy" for the web server. That is the form
    in which most teams could try this: their files stay where they are.
-6. **What is still missing before a public claim about speed:** the same
-   runs between machines that are really apart, on machines with enough
-   processor cores for the clients, and on more than 0.4 GB of data.
+6. **What is still missing before these numbers can be relied on
+   elsewhere:** the same runs between machines that are really apart, on
+   machines with enough processor cores for the clients, and on more
+   than 0.4 GB of data.
 
 ---
 

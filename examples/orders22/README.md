@@ -49,7 +49,7 @@ python3 examples/orders22/separate.py --chorusdb target/release/chorusdb
 ```
 
 `separate.py` starts `chorusdb serve` and three `chorusdb node` programs,
-each with its own folder, and checks five things. Last run here
+each with its own folder, and checks six things. Last run here
 (2026-12-19, scale 0.3, 95 MB):
 
 | | Result |

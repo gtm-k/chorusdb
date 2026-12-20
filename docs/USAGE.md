@@ -1,6 +1,6 @@
 # How ChorusDB is used: load, start, ask, change
 
-**State on 2026-12-19.** ChorusDB is a program you can run. It serves files
+**State on 2026-12-20.** ChorusDB is a program you can run. It serves files
 to DuckDB, Polars or anything else that reads parts of a file over HTTP.
 The pieces run as separate programs, each with its own folder on disk, and
 have been tested that way on one machine. They have not yet been tried on
@@ -25,7 +25,7 @@ files, let DuckDB or Polars ask" (`DESIGN.md`, C7).
 | **Files that stay where they are** | `chorusdb serve --source https://host/folder/` (or `http://`): the files stay on the web server or in the bucket they are already in. `chorusdb index` reads them once and makes a version; nodes fetch blocks from that address and from each other. No second copy (section 3). | Buckets that want a signed request (private ones). Reaching the address through a proxy. A run against a cloud provider's bucket: `https://` was tested against servers on one machine. |
 | **Who may change it** | Only writers the operator has allowed. Each writer has a key of its own (`chorusdb keygen`) and signs everything it sends; the operator keeps the list (`chorusdb allow`, `deny`, `writers`). A stranger can change nothing and store nothing (section 3). | Private data: **reading is open** to anyone who can reach a node or the serving machine. Rights per file or per folder: an allowed writer may change any file. |
 | **Asking** | Any SQL DuckDB can run, and Polars data frames, against the address of your node. Joins across many tables work. A node lists its files, also the way an S3 bucket does, so patterns like `s3://latest/sales/*.parquet` work. | See section 4: nothing is missing for a person who runs DuckDB or Polars. What is missing is a way in for tools that cannot use them. |
-| **Changing** | `chorusdb publish <folder>`: the folder becomes the next version while nodes keep running. `chorusdb add`, `replace` and `rm`: change single files without having the others; `chorusdb ls` lists the current version; `--dry-run` shows what would change and be sent. Only blocks the origin lacks are sent. Old versions stay readable. Writers at the same moment do not undo each other. | Changing a row with SQL. Writing from DuckDB or Polars straight into the swarm. Removing old versions. See section 5. |
+| **Changing** | `chorusdb publish <folder>`: the folder becomes the next version while nodes keep running. `chorusdb add`, `replace` and `rm`: change single files without having the others; `chorusdb ls` lists the current version; `--dry-run` shows what would change and be sent. Only blocks the origin lacks are sent. A node keeps answering for each version it has read. Writers at the same moment do not undo each other. | Changing a row with SQL. Writing from DuckDB or Polars straight into the swarm. Removing old versions. Reading an old version on a node that never read it. See section 5. |
 | **Sharing** | Blocks, between nodes. A block that is on its way to one node is not fetched from the origin again by its neighbours. | Sharing computed answers, and asking another machine to compute. See section 6. |
 
 ---
@@ -268,6 +268,15 @@ pl.scan_parquet("http://127.0.0.1:7979/latest/sales.parquet").filter(pl.col("day
 - `/latest/<file>` is the newest version. `/v/<number>/<file>` is one
   fixed version, which never changes under you in the middle of a piece
   of work.
+- A change can land while you read at `/latest/`. DuckDB sends each
+  file's tag back, so it finishes every file as it was when it began to
+  read it; two files of one question can still come from two versions.
+  Polars does not send the tag back. For work that must see one version,
+  ask at `/v/<number>/`, or use `pin()` of the Python helper below.
+- A node knows the current version and each version it read while that
+  version was current, since it started. For any other number it answers
+  `404`, "this node does not know that version". Looking up an older
+  version on a node that has not seen it is not built.
 - `/latest/` and `/v/<number>/` on their own give the list of files, one
   per line with its size. Add folders to narrow it: `/latest/sales/`.
 - Joins, filters, window functions: whatever the engine can do. The engine
@@ -371,8 +380,10 @@ chorusdb publish warehouse --join 10.0.0.5:7400 --key <key>
   95 MB Orders-22 example: changing one number in the largest table sent 3 of
   104 blocks (1.05 MB), and each node fetched 1.1 MB to move to the new
   version.
-- Old versions stay readable under `/v/<number>/`, so work in progress is
-  not disturbed.
+- A node that read the old version keeps answering for it under
+  `/v/<number>/`, so work that asks there is not disturbed. A node that
+  joined or restarted after the change cannot read the old version
+  (section 4).
 - If two people publish a folder at the same moment, one is accepted and
   the other is refused and told to run it again. Nothing is half-changed.
 
@@ -420,8 +431,7 @@ today's fixed 1 MiB blocks, so the whole file is sent again.
 Built: nodes share **blocks**. That is what makes a reader fast when a
 neighbour already holds the data (`RESULTS.md`).
 
-Not built: sharing **answers**. Two forms, both from the owner's review of
-this document:
+Not built: sharing **answers**. Two forms:
 
 - a node that already computed an answer hands it to the next node that
   asks the same question at the same version;
@@ -487,9 +497,9 @@ kept, and monitoring.
 
 | Your data is in | How it would get in | Needs |
 |---|---|---|
-| A CSV file | The loader reads it directly. | Building the loader. A CSV reader is small and can be written from scratch, as the brief requires. |
+| A CSV file | The loader reads it directly. | Building the loader. A CSV reader is small and can be written from scratch, as the project's rule on dependencies asks. |
 | A database | Export the table or a query result to CSV, then as above. | Nothing more. (A loader that connects to the database itself would need a driver: a new dependency.) |
-| A Parquet file | Export to CSV with a tool you already have, then as above. | Nothing more. Reading Parquet directly needs a Parquet library, which the brief rules out. Allowing one in the loader only, never in the core or the nodes, is the owner's call. |
+| A Parquet file | Export to CSV with a tool you already have, then as above. | Nothing more. Reading Parquet directly needs a Parquet library, which the project's rule on dependencies rules out. Allowing one in the loader only, never in the core or the nodes, was left open. |
 
 Things to know:
 
@@ -536,7 +546,8 @@ program with a sub-command per role (origin, coordinator, node, load, ask).
   the node that takes a question as text and returns rows, plus a
   command-line tool that uses it. Browsers and BI tools need more: a small
   subset of SQL and a way in that they already speak (HTTP, or a database
-  wire protocol). The brief leaves SQL and browser clients out of scope.
+  wire protocol). SQL and browser clients were out of scope for the first
+  prototype.
 - **Every question runs on exactly one version.** The node picks the newest
   head before it starts and uses that version's manifest for the whole
   question, even if the table changes meanwhile.
@@ -545,8 +556,8 @@ program with a sub-command per role (origin, coordinator, node, load, ask).
 
 ![Asking with an engine you already use](diagrams/engine.svg)
 
-The owner asked for SQL or data frames, with DuckDB or Polars doing the
-work. This is the way to get that without building a SQL engine
+The aim was SQL or data frames, with DuckDB or Polars doing the work.
+This is the way to get that without building a SQL engine
 (`DESIGN.md`, C7):
 
 - Your node opens a local address. The table appears there as a file.
@@ -567,9 +578,10 @@ work. This is the way to get that without building a SQL engine
   duckdb.sql(f"select region, sum(amount) from '{sales}' where day >= 700 group by region")
   ```
 
-**Not built, and it needs the owner's yes:** it stores your file's own bytes
-instead of this project's chunk format, and testing it needs DuckDB or
-Polars installed as a test tool.
+**Not built when this was written, and a change of direction:** it stores
+your file's own bytes instead of this project's chunk format, and testing
+it needs DuckDB or Polars installed as a test tool. It is what was built
+next (sections 1 to 6 above).
 
 ---
 

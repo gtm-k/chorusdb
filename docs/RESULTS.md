@@ -946,7 +946,8 @@ waits 1.3 s with sharing and 228 s without.
 This is real software on both ends: the `chorusdb` program and DuckDB
 2.0.1. Everything before this section is the simulator. It was measured
 twice. The chart above is the second measurement, from the code as it
-stands (after the cold-start fix, `DESIGN.md` C10, and milestone 2). The
+stands (after the cold-start fix, `DESIGN.md` C10, and the move to
+separate programs with blocks on disk). The
 first measurement, before the fix, met the test only up to 5 clients. It
 is kept below, because the difference between the two is the finding.
 
@@ -1046,7 +1047,8 @@ first time (16.7, 21.3, 45.1, 102.5, 227.8 s then; 16.7, 21.3, 45.2,
 
 ![The first measurement, before the cold-start fix](charts/real_orders22_first.svg)
 
-Same setup, same seeds, the code as it was at milestone 1
+Same setup, same seeds, the code as it was when DuckDB could first read
+through a node
 (`results/real_orders22_first/`). Three repeats for 1 to 10 clients, one run
 at 20.
 
@@ -1096,7 +1098,7 @@ drawing it.
 
 - **This is the setting that suits the idea**: data far away and slow,
   readers next to each other. With the origin next door the swarm gains
-  nothing (measured in the simulator and in milestone 1). The result says
+  nothing (measured in the simulator and in the first DuckDB runs). The result says
   the hypothesis holds *here*, not everywhere.
 - **One machine.** The "far" origin is the same machine with its sending
   slowed down and delayed. Real distance also loses and reorders packets;
@@ -1104,7 +1106,7 @@ drawing it.
   (`examples/orders22/separate.py`), but in this run they share one program
   (`chorusdb local`).
 - **No 50 clients.** The brief's chart goes to 50. This machine has four
-  cores and 16 GB, which is not enough for 50 DuckDB processes.
+  cores and 15 GB, which is not enough for 50 DuckDB processes.
 - **One origin-only run at 20 clients**, three of everything else.
 - **A cold start only.** Every client arrives within 30 seconds and asks
   each question once. That is the hard case for the swarm; a team that
@@ -1218,20 +1220,20 @@ not their questions.
 
 ### What this means for sharing answers
 
-- **Reusing answers by exact question (step 1): not worth building for
+- **Reusing answers by exact question: not worth building for
   agents that write their own SQL.** Measured under the line set
   beforehand in both groups.
-- **Asking a neighbour to compute (step 2) is not settled by this
+- **Asking a neighbour to compute is not settled by this
   measurement,** because it needs no repeat. Its case is a reader that
   needs little from a large dataset its neighbours hold. Here the dataset
   is small and nobody held it at the start, so there was no neighbour to
   ask in the seconds that mattered.
 - **The repetition that exists is in meaning, not in text.** To use it, a
   store would have to recognise that two different statements want the
-  same numbers. That is a much harder thing than step 1, and this
+  same numbers. That is a much harder thing than reuse by exact question, and this
   measurement does not say how much it would catch. A cheaper way to the
   same end is to stop the statements from differing: summary tables
-  published with the data (step 3), or a small fixed vocabulary of
+  published with the data, or a small fixed vocabulary of
   measures and groupings that agents ask through.
 
 ### What this does not cover

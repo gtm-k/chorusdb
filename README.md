@@ -57,9 +57,10 @@ call Orders-22).
 - **Through ChorusDB the wait stays where it was for one client:** 50 s
   alone, 55 s with twenty. The far source sends the data once (280 MB
   instead of 4,192 MB) and the clients pass it on to each other.
-- **A client that joins after someone else has read the data waits 3 to
-  4 s** instead of 50 s (11 s when nineteen join at the same moment on
-  this 4-core machine). From its own disk the same questions take 2.5 s.
+- **A client that joins after someone else has read the data waits 3.5
+  to 4 s** instead of 50 s (11 s when nineteen join within 20 seconds on
+  this 4-core machine). From its own disk the same questions take 2.3 to
+  2.7 s.
 
 Where it does not help, measured the same way: a client alone gains
 almost nothing (50 s against 54 s). The first reader always pays for the
@@ -108,15 +109,15 @@ sequenceDiagram
     Note over N: Which blocks cover those bytes?<br/>Blocks already kept need no network.
     N->>C: who has block X?
     C-->>N: these nodes
-    alt a node nearby has it, or is fetching it
+    alt a node that has it, or is fetching it, would answer soonest
         N->>P: send block X
         P-->>N: block X
-    else nobody has it yet
+    else the origin would answer soonest, or nobody has it yet
         N->>O: send block X
         O-->>N: block X
     end
     Note over N: Check the block against its name.<br/>Keep it. Serve it to the next node that asks.
-    N-->>D: the bytes, all from version 7
+    N-->>D: the bytes, from that file as it is in version 7
 ```
 
 ### Changing
@@ -140,7 +141,7 @@ sequenceDiagram
         Note over W: Make the change again on top of version 8.
     end
     C->>N: the head is version 8 (passed on from node to node)
-    Note over N: A question already running finishes on version 7.<br/>The next one reads version 8<br/>and fetches only the new blocks.
+    Note over N: A file DuckDB is reading is finished as it was in version 7.<br/>The next question reads version 8<br/>and fetches only the new blocks.
 ```
 
 ## Try it
@@ -149,7 +150,7 @@ You need stable Rust and a C compiler to build it (the TLS library
 brings a C library with it), and DuckDB or Polars to ask with.
 
 ```bash
-cargo install --path crates/chorusdb
+cargo install --locked --path crates/chorusdb
 ```
 
 ### On one machine, in one minute
@@ -221,9 +222,14 @@ chorusdb publish /path/to/folder/of/parquet --join HOST:7400 --key KEY
 chorusdb add june.parquet --as sales/ --join HOST:7400 --key KEY
 ```
 
-Nodes keep running. Questions already under way finish on the old
-version. Only the blocks that changed travel. Old versions stay readable
-at `/v/<number>/`.
+Nodes keep running, and only the blocks that changed travel. A reader
+that must not see a change halfway asks at `/v/<number>/` (the Python
+helper's `pin()` does that): every file then comes from that one
+version. At `/latest/`, DuckDB still finishes each file as it was when
+it began to read it, because it sends the file's tag back. A question
+over several files, or a tool that does not send the tag back (Polars),
+can meet the new version in the middle. A node keeps answering at
+`/v/<number>/` for each version it has read since it started.
 
 If your data is CSV, JSON or in a database, `examples/load` turns it into
 sorted Parquet and publishes it. All of this, step by step, is in
@@ -268,7 +274,7 @@ checked (130 runs in all, 30,663 answers, none wrong):
 | | 5 | 9.7 s | 266 s | 56 s | 1,463 MB / 351 MB |
 | | 20 | 29 s | 902 s | 97 s | 5,833 MB / 368 MB |
 
-Three more things the same runs showed:
+Four more things the same runs showed:
 
 - **Sharing is the whole effect.** The same nodes with sharing switched
   off wait 50, 208 and 871 s at 1, 5 and 20 clients on the first
@@ -310,11 +316,11 @@ they read, which is what ChorusDB already passes between nodes.
 |---|---|
 | A way to deliver files, block by block, checked, from the nearest machine that has them | A query engine. DuckDB and Polars do the SQL and the data frames. |
 | Something to compare with a mirror, a CDN or a caching proxy (not done yet) | Something to rank against ClickHouse, DuckDB or Snowflake. With ChorusDB in front, the engine's own speed is the best case ([why](docs/BENCHMARKS.md#4a-how-this-relates-to-database-leaderboards)). |
-| Versioned: every question reads exactly one version | A database with transactions. One coordinator orders changes to whole files. |
+| Versioned: a question asked at `/v/<number>/` reads exactly one version, whatever is published meanwhile | A database with transactions. One coordinator orders changes to whole files. |
 | Faster for the second reader than for the first | Faster for a reader alone, or when the data is already next door |
 | Open for reading by anyone who can reach a node | A place for private data (not yet) |
 | Able to sit in front of files you already serve over `http://` or `https://` | Able to read a private bucket yet: it cannot sign in |
-| Built on four outside libraries: three for cryptography (BLAKE3, Ed25519 and `rustls` for `https://`) and one that reads the XML list a bucket answers with (`roxmltree`) | Built on BitTorrent, libp2p, Arrow or Parquet libraries. The format, protocol and cache are its own. |
+| Built on five outside libraries, and what they bring with them: three for cryptography (BLAKE3, Ed25519 and `rustls` for `https://`), one that finds the machine's trusted certificates (`rustls-native-certs`) and one that reads the XML list a bucket answers with (`roxmltree`) | Built on BitTorrent, libp2p, Arrow or Parquet libraries. The format, protocol and cache are its own. |
 
 ## Limits today
 
@@ -332,13 +338,23 @@ they read, which is what ChorusDB already passes between nodes.
   no question can start at `/latest` and no change can be published.
   While the origin is stopped, a block that no node has kept cannot be
   read.
-- **Nothing is ever erased.** Old versions are kept for good.
+- **Nothing is ever erased.** The serving machine keeps every version
+  for good. The one exception: with files left at a web address, a file
+  overwritten there takes its old version with it.
+- **A node reads only the versions it has seen.** `/v/<number>/` works
+  for the current version and for each version the node read while that
+  version was current. A node that joined or restarted later answers
+  "this node does not know that version", although the serving machine
+  still holds the blocks.
 - **Files left at a web address must be readable without signing in.**
   `http://` and `https://` both work; private buckets do not yet.
   `https://` was tested against servers on one machine (two different
   TLS implementations), not yet against a cloud provider's bucket.
 - **You build it from source**, with Rust and a C compiler. There are
   no packages yet.
+- **Linux only so far.** It was built and tested on Linux. macOS is
+  untried. Windows is not supported: the program reads its random
+  numbers from `/dev/urandom`.
 
 ## Where to read more
 
@@ -349,7 +365,6 @@ they read, which is what ChorusDB already passes between nodes.
 | [docs/RESULTS.md](docs/RESULTS.md) | Every experiment since the first prototype, including the ones that went against the idea |
 | [docs/DESIGN.md](docs/DESIGN.md) | The design, the messages, and each decision that was challenged |
 | [SECURITY.md](SECURITY.md) | What a reader can rely on, who may change data, what is open |
-| [docs/research/standard-benchmarks.md](docs/research/standard-benchmarks.md) | How the standard workloads were chosen, with sources |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## What is in the repository
