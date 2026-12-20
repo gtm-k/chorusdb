@@ -350,6 +350,7 @@ they read, which is what ChorusDB already passes between nodes.
 | [docs/DESIGN.md](docs/DESIGN.md) | The design, the messages, and each decision that was challenged |
 | [SECURITY.md](SECURITY.md) | What a reader can rely on, who may change data, what is open |
 | [docs/research/standard-benchmarks.md](docs/research/standard-benchmarks.md) | How the standard workloads were chosen, with sources |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## What is in the repository
 

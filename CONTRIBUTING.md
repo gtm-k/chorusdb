@@ -87,6 +87,8 @@ negative result is a valid outcome and a welcome contribution.
   did not check.
 - Update the "what is built" table in `docs/USAGE.md` when a command
   changes.
+- Add a line to `CHANGELOG.md` under "Unreleased" when a change matters
+  to a person who uses the project.
 
 ## Where things are
 
