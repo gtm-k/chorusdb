@@ -40,10 +40,19 @@ pub mod web;
 pub mod writers;
 
 use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 
 /// The server locks this file. Its presence also keeps the store out of folder scans.
 pub(crate) const STORE_MARKER: &str = ".chorusdb-store";
+
+/// Listen on `address`. A failure names the address and `option`, the
+/// way to choose another: this program opens several addresses, and
+/// "address already in use" alone does not say which one was taken.
+pub(crate) fn listen_on(address: SocketAddr, option: &str) -> io::Result<TcpListener> {
+    TcpListener::bind(address)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {address}: {e}. {option} chooses another")))
+}
 
 /// 32 bytes from the operating system's random source.
 pub fn random_seed() -> std::io::Result<[u8; 32]> {

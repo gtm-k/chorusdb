@@ -46,7 +46,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -68,7 +68,7 @@ use crate::disk::Disk;
 use crate::publish::scan_dir;
 use crate::web::Address;
 use crate::writers::{as_rule, read_list};
-use crate::{hex32, parse_hex32, random_seed, write_whole};
+use crate::{hex32, listen_on, parse_hex32, random_seed, write_whole};
 
 /// How the serving side is set up.
 pub struct ServeOptions {
@@ -401,10 +401,13 @@ pub fn start(options: &ServeOptions) -> io::Result<Serving> {
             commit(&head, head.version, catalog).map_err(|e| invalid(format!("cannot make a new version: {e:?}")))?
         }
     };
-    let coordinator_listener = TcpListener::bind(options.listen)?;
+    let coordinator_listener = listen_on(options.listen, "--listen HOST:PORT")?;
     let coordinator_addr = coordinator_listener.local_addr()?;
     let origin_port = if options.listen.port() == 0 { 0 } else { options.listen.port().checked_add(1).unwrap_or(0) };
-    let origin_listener = TcpListener::bind(SocketAddr::new(options.listen.ip(), origin_port))?;
+    let origin_listener = listen_on(
+        SocketAddr::new(options.listen.ip(), origin_port),
+        "--listen HOST:PORT (the port after it is used too)",
+    )?;
     let origin_addr = origin_listener.local_addr()?;
 
     // Both are "on this host" for whoever asks the registry: a node on

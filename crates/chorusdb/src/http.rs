@@ -8,7 +8,10 @@
 //!
 //! * `/v/<version>/<path>` is the file at that version, for good. A
 //!   question that touches several files should use this form: all of them
-//!   are then certain to come from one version.
+//!   are then certain to come from one version. The node answers for the
+//!   current version and for each version it has read since it started
+//!   ([`crate::reader::Reader::catalog_of`]); for any other it says that
+//!   it does not know that version.
 //! * `/latest/<path>` is the file at the current version. Each request
 //!   that does not name a tag (below) makes the node check with the
 //!   coordinator first, so a reader never starts on a stale version.
@@ -53,6 +56,10 @@ const IDLE: Duration = Duration::from_secs(60);
 const MAX_LINE: u64 = 8 * 1024;
 /// Most header lines accepted.
 const MAX_HEADERS: usize = 100;
+/// What a reader is told who asks for a version this node cannot name
+/// (see [`Reader::catalog_of`]).
+const UNKNOWN_VERSION: &str =
+    "this node does not know that version: it knows the current one and each one it has read since it started";
 
 /// Counters of one door.
 #[derive(Default)]
@@ -358,7 +365,7 @@ fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(&'a str, 
         let (version, rest) = rest.split_once('/').ok_or_else(|| not_found("no such file"))?;
         let version: u64 = version.parse().map_err(|_| not_found("no such version"))?;
         let catalog = ctx.reader.catalog_of(version).map_err(fail)?;
-        let catalog = catalog.ok_or_else(|| not_found("this node does not know that version"))?;
+        let catalog = catalog.ok_or_else(|| not_found(UNKNOWN_VERSION))?;
         let file = ctx.reader.file_at(&catalog, rest).map_err(fail)?.ok_or_else(|| not_found("no such file"))?;
         if let Some(Ok(tags)) = &asked {
             if !tags.contains(&file.tag) {
@@ -425,7 +432,7 @@ fn list(path: &str, query: &str, ctx: &Context) -> Option<Listed> {
         (None, Some((_, catalog))) => {
             Ok(("text/tab-separated-values; charset=utf-8", listing::plain_answer(catalog.files(), &folder)))
         }
-        (None, None) => Err(("404 Not Found", "this node does not know that version\n".to_string())),
+        (None, None) => Err(("404 Not Found", format!("{UNKNOWN_VERSION}\n"))),
     })
 }
 

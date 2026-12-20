@@ -47,7 +47,9 @@ def main():
         time.sleep(1.2)                   # a running `chorusdb serve` reads its list of writers again within a second
         try:
             join = dict(program=args.chorusdb, key=facts["key"])
-            with chorusdb.join(facts["join"], **join) as one, chorusdb.join(facts["join"], **join) as two:
+            os.environ["HOME"] = home     # so that "~" below is the scratch home, not yours
+            with chorusdb.join(facts["join"], **join) as one, \
+                    chorusdb.join(facts["join"], cache="~/blocks", **join) as two:
                 print(one)
                 check("the file list", sorted(one.files())[0][0], "five.parquet")
                 check("the number of files", len(one.files()), 1 + len(by_year))
@@ -66,6 +68,8 @@ def main():
                 check("the second node took its blocks from the first, not from the origin",
                       two.counters()["bytes fetched from other nodes"] > 0, True)
                 check("no block failed its check", one.counters()["blocks that failed their check"], 0)
+                check('a cache folder given with "~" lies in the home folder',
+                      os.path.isdir(f"{home}/blocks") and len(os.listdir(f"{home}/blocks")) > 0, True)
 
                 # A pinned version stays put while a new one is published.
                 fixed = one.pin()

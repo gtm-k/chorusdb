@@ -830,7 +830,7 @@ fn draw(dir: &Path, rows: &[Row]) {
             "Line: middle of {} simulated runs. Shading: fastest to slowest run. Lower is faster.",
             seeds_of(rows, np)
         );
-        // With the baseline: the pass rule of the brief, in this setting,
+        // With the baseline: the pass rule (DESIGN.md, section 3), in this setting,
         // for the current design.
         let np_current = if np_have(Arm::SwarmSoonest) { Arm::SwarmSoonest } else { Arm::Swarm };
         let mut base = line(rows, np, Arm::Baseline, &np_counts, median);

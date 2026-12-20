@@ -2,6 +2,9 @@ target/
 # Per-query records of experiment A (about 20 MB); regenerate with `cargo run --release --bin exp_a run`.
 results/exp_a/headline_queries.csv
 __pycache__/
+# Left behind by `pip install ./python`.
+python/build/
+*.egg-info/
 # Benchmark data and scratch folders (made by benchmarks/prepare.py and run.py).
 benchmarks/data/
 benchmarks/work/

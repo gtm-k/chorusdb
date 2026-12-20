@@ -6,9 +6,10 @@
     swarm.duckdb().sql("SELECT count(*) FROM 's3://latest/sales/*.parquet'").show()
 
 `join` starts a `chorusdb node` on this machine as a child process and
-waits until it answers. The node fetches blocks from other nodes first and
-from the origin as a fallback, checks every block, and keeps what it
-fetched to serve to the next reader. DuckDB or Polars does the asking.
+waits until it answers. The node fetches each block from the source that
+has been answering soonest (usually another node that has it, otherwise
+the origin), checks every block, and keeps what it fetched to serve to
+the next reader. DuckDB or Polars does the asking.
 
 This module is a convenience. It adds nothing that the `chorusdb` program
 and plain DuckDB or Polars cannot do by hand (docs/USAGE.md, section 4).
@@ -185,7 +186,8 @@ def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing
     """
     args = [_program(program), "node", "--join", address, "--key", key, "--http", http]
     if cache:
-        args += ["--cache", str(cache)]
+        # No shell stands between this and the program, so "~" is opened here.
+        args += ["--cache", os.path.expanduser(str(cache))]
     if cache_mb:
         args += ["--cache-mb", str(cache_mb)]
     if not sharing:

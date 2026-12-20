@@ -6,7 +6,7 @@
 //! (For one program per machine see [`crate::serve`] and [`crate::node`].)
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use chorusdb_core::{PublicKey, Signer};
@@ -20,7 +20,7 @@ use chorusdb_node::{shared, Shared};
 
 use crate::node::{client_config, NodeDoor};
 use crate::publish::Published;
-use crate::random_seed;
+use crate::{listen_on, random_seed};
 
 /// How a local swarm is set up.
 pub struct Options {
@@ -144,7 +144,7 @@ pub fn start(published: &Published, options: &Options) -> io::Result<LocalSwarm>
     let mut local = Vec::new();
     for (i, report) in reports.into_iter().enumerate() {
         let port = if options.first_port == 0 { 0 } else { options.first_port + i as u16 };
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        let listener = listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), "--port P")?;
         let door = cluster.door(client_id(i)).expect("the node was just spawned");
         let door = NodeDoor::open(listener, door, report.clone(), format!("node {}", i + 1), options.timeout)?;
         local.push(LocalNode { http: door.addr(), report, door });

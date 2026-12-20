@@ -1,6 +1,6 @@
 //! One client, several transfers at once.
 //!
-//! The owner's question: "what if a client opens 4 connections, to create a
+//! The question: "what if a client opens 4 connections, to create a
 //! swarm where it can speed itself up?" This runs one client alone against
 //! an origin, with the number of transfers it may have in flight set to 1,
 //! 2, 4, 6 (the default), 8, 16 and 32, with the origin near (10 ms) and far

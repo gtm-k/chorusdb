@@ -72,3 +72,7 @@ jobs:
         run: python3 examples/patterns/check.py --chorusdb target/release/chorusdb
       - name: The Python helper
         run: python3 python/check.py --chorusdb target/release/chorusdb
+      - name: The Python helper installs the way the README says
+        run: |
+          pip install ./python
+          cd "$RUNNER_TEMP" && python3 -c "import chorusdb; print(chorusdb.__file__, chorusdb.join, chorusdb.local)"

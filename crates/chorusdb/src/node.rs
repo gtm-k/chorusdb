@@ -29,6 +29,7 @@ use chorusdb_node::{shared, Shared};
 
 use crate::disk::Disk;
 use crate::http::{self, Context, HttpStats, Server};
+use crate::listen_on;
 use crate::reader::Reader;
 use crate::source::{self, Places, SourceStats};
 use crate::web::Address;
@@ -260,7 +261,7 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
         io::Error::new(io::ErrorKind::InvalidInput, format!("the swarm's files cannot be read: {why}"))
     })?;
 
-    let listener = TcpListener::bind(options.listen)?;
+    let listener = listen_on(options.listen, "--listen HOST:PORT")?;
     let listen = listener.local_addr()?;
     let (id, book) = Remote::join(options.join, listen.port())?;
 
@@ -299,7 +300,7 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
         results.deliver_through(endpoint.door());
     }
     let door = NodeDoor::open_reading(
-        TcpListener::bind(options.http)?,
+        listen_on(options.http, "--http HOST:PORT")?,
         endpoint.door(),
         report.clone(),
         format!("node {id}"),

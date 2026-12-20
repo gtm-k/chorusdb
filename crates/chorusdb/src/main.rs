@@ -35,13 +35,15 @@ Across machines (or several programs on one machine):
 
   chorusdb node --join HOST:PORT --key KEY [--http HOST:PORT] [--cache DIR]
                [--cache-mb M] [--listen HOST:PORT] [--no-sharing]
+               [--source URL]
 
     A node, on each machine that reads. Joins the swarm served at
     HOST:PORT and answers readers on --http (default 127.0.0.1:7979):
 
       SELECT count(*) FROM read_parquet('http://127.0.0.1:7979/latest/<file>');
 
-    /latest/ is the current version and /v/<number>/ a fixed one. Either,
+    /latest/ is the current version and /v/<number>/ a fixed one: the
+    current one, or one this node has read since it started. Either,
     on its own or with folders after it, lists the files there. The node
     also lists them the way an S3 bucket does, so patterns work:
     s3://latest/sales/*.parquet, s3://v/<number>/... (endpoint
@@ -50,6 +52,9 @@ Across machines (or several programs on one machine):
     Keeps up to M megabytes of blocks (default 1024), in DIR if given
     (they are there again after a restart), else in memory. Serves the
     blocks it holds to other nodes on --listen (default: any free port).
+    In a swarm whose files stay at a web address (below), --source URL
+    makes this node read them from another address that holds the same
+    files.
 
   chorusdb publish <folder> --join HOST:PORT --key KEY [--dry-run]
 
