@@ -1,0 +1,19 @@
+[package]
+name = "chorusdb"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The ChorusDB program (`chorusdb`): publish files as blocks and serve them to DuckDB, Polars or anything else that reads HTTP byte ranges."
+readme = "../../README.md"
+keywords = ["analytics", "parquet", "peer-to-peer", "content-addressed", "duckdb"]
+categories = ["database", "network-programming", "command-line-utilities"]
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chorusdb-core = { path = "../core" }
+chorusdb-net = { path = "../net" }
+chorusdb-node = { path = "../node" }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"

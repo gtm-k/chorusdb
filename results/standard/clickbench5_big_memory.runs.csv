@@ -1,0 +1,3 @@
+suite,arm,clients,seed,origin_mbit,origin_delay_ms,ramp_s,think_s,passes,threads,memory_mb,one_first,data_bytes,origin_bytes,peer_bytes,failed_checks,wrong,asked,expected,median_question_s,median_client_s,first_client_s,took_s
+clickbench,direct,1,1,50,100,20.0,0.5,1,2,8000,0,861443392,826508608,0,0,0,44,44,0.4367,151.189,,180.7
+clickbench,swarm,1,1,50,100,20.0,0.5,1,2,8000,0,861443392,836306110,0,0,0,44,44,0.2285,144.045,,176.4

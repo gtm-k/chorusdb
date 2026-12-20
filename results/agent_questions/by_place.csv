@@ -1,0 +1,19 @@
+group,same_by,questions,asked,share_count
+same,text,1 to 5,50,0.02
+same,text,6 to 10,50,0.0
+same,text,11 to 15,47,0.0
+same,text,16 to 20,11,0.0
+same,tree,1 to 5,50,0.02
+same,tree,6 to 10,50,0.0
+same,tree,11 to 15,47,0.0
+same,tree,16 to 20,11,0.0
+same,answer,1 to 5,50,0.06
+same,answer,6 to 10,50,0.02
+same,answer,11 to 15,47,0.0426
+same,answer,16 to 20,11,0.0
+split,text,1 to 5,48,0.0
+split,text,6 to 10,11,0.0
+split,tree,1 to 5,48,0.0
+split,tree,6 to 10,11,0.0
+split,answer,1 to 5,48,0.0
+split,answer,6 to 10,11,0.0

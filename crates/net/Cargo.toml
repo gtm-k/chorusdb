@@ -1,0 +1,11 @@
+[package]
+name = "chorusdb-net"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Protocol messages and the Net trait, with a deterministic simulator and a localhost TCP transport."
+
+[dependencies]
+chorusdb-core = { path = "../core" }

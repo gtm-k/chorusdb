@@ -1,0 +1,13 @@
+[package]
+name = "chorusdb-node"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The three roles: origin, coordinator and client."
+
+[dependencies]
+chorusdb-core = { path = "../core" }
+chorusdb-engine = { path = "../engine" }
+chorusdb-net = { path = "../net" }

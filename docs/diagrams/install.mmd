@@ -1,0 +1,20 @@
+%%{init: {"theme": "base", "fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "sequence": {"mirrorActors": false, "messageMargin": 30, "actorFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "noteFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "messageFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif"}, "themeVariables": {"fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "fontSize": "14px", "primaryColor": "#ffffff", "primaryBorderColor": "#c2c2c2", "primaryTextColor": "#191919", "lineColor": "#666666", "secondaryColor": "#f5f5f5", "tertiaryColor": "#ffffff", "noteBkgColor": "#f5f5f5", "noteBorderColor": "#d9d9d9", "noteTextColor": "#191919", "actorBkg": "#ffffff", "actorBorder": "#c2c2c2", "actorTextColor": "#191919", "signalColor": "#666666", "signalTextColor": "#191919", "labelBoxBkgColor": "#ffffff", "labelBoxBorderColor": "#c2c2c2", "labelTextColor": "#191919", "loopTextColor": "#191919", "sequenceNumberColor": "#ffffff", "clusterBkg": "#fafafa", "clusterBorder": "#d9d9d9", "edgeLabelBackground": "#ffffff"}}}%%
+sequenceDiagram
+    autonumber
+    actor U as You
+    participant N as Your node
+    participant C as Coordinator
+    participant O as Origin or another node
+    rect rgb(255, 244, 222)
+    U->>N: install and start<br/>(coordinator's address and public key)
+    end
+    N->>C: join
+    C-->>N: signed head (version, manifest name)<br/>and a few other nodes
+    Note over N: Check the signature on the head.
+    N->>O: send me that manifest
+    O-->>N: manifest
+    Note over N: Check the manifest against its name.<br/>Ready: knows the table, holds no data yet.
+    rect rgb(255, 244, 222)
+    U->>N: connect and ask questions
+    end
+    Note over U,O: Shaded steps are not built yet. The rest runs today, in the simulator and over TCP.

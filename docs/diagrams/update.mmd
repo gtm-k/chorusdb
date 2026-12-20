@@ -1,0 +1,26 @@
+%%{init: {"theme": "base", "fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "sequence": {"mirrorActors": false, "messageMargin": 30, "actorFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "noteFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "messageFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif"}, "themeVariables": {"fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "fontSize": "14px", "primaryColor": "#ffffff", "primaryBorderColor": "#c2c2c2", "primaryTextColor": "#191919", "lineColor": "#666666", "secondaryColor": "#f5f5f5", "tertiaryColor": "#ffffff", "noteBkgColor": "#f5f5f5", "noteBorderColor": "#d9d9d9", "noteTextColor": "#191919", "actorBkg": "#ffffff", "actorBorder": "#c2c2c2", "actorTextColor": "#191919", "signalColor": "#666666", "signalTextColor": "#191919", "labelBoxBkgColor": "#ffffff", "labelBoxBorderColor": "#c2c2c2", "labelTextColor": "#191919", "loopTextColor": "#191919", "sequenceNumberColor": "#ffffff", "clusterBkg": "#fafafa", "clusterBorder": "#d9d9d9", "edgeLabelBackground": "#ffffff"}}}%%
+sequenceDiagram
+    autonumber
+    actor U as You
+    participant W as Your node
+    participant O as Origin
+    participant C as Coordinator
+    participant P as Other nodes
+    rect rgb(255, 244, 222)
+    U->>W: set the quantity in row 1,234 to 11
+    end
+    Note over W: Rewrite the one chunk that holds that value.<br/>New manifest: the old one with one line changed.
+    W->>O: store the new chunk and the new manifest
+    O-->>W: stored
+    W->>C: commit this manifest on top of version 7
+    C->>O: do you hold this manifest<br/>and everything it lists?
+    O-->>C: yes, and its statistics are true
+    alt nobody else changed the table since version 7
+        C-->>W: committed: signed head, version 8
+    else someone else got there first
+        C-->>W: stale: the head is already version 8
+        Note over W: Redo the change on version 8 and try again.
+    end
+    W->>P: the head is version 8 (passed on from node to node)
+    Note over P: Queries already running finish on version 7.<br/>The next query gets version 8 and fetches<br/>the new manifest and the one new chunk.<br/>Every other chunk is reused.
+    Note over U,P: The shaded step is not built yet. The rest runs today.

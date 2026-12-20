@@ -1,0 +1,3 @@
+group,agents,questions,bytes_needed_each_agent_counted,bytes_needed_counted_once,share_needed_by_another_too,bytes_fetched_from_origin,bytes_fetched_from_nodes,answer_bytes,seconds_waited,seconds_with_data_at_hand
+same,10,158,761322973,79834640,0.8951,79521551,681167342,30828,148.0473,29.691
+split,10,59,547902402,75640336,0.8619,75643599,472258803,18685,128.8029,10.3695

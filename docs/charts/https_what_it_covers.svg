@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+  <title>What https:// protects in a swarm whose files stay in a bucket, and what it does not</title>
+  <desc>The link between a node and the bucket is encrypted and the bucket's certificate is checked. The links between nodes, and between a node and DuckDB on the same machine, are not encrypted. Every block is checked against its signed name everywhere.</desc>
+  <rect width="760" height="420" fill="#ffffff"/>
+  <text x="30" y="34" font-size="17" font-weight="600" fill="#1f2328">What https:// protects, and what it does not</text>
+  <text x="30" y="58" font-size="13" fill="#57606a">A swarm whose files stay in a bucket. Only the link to the bucket is encrypted.</text>
+
+  <!-- the links -->
+  <line x1="190" y1="185" x2="330" y2="185" stroke="#2e9e5b" stroke-width="6" stroke-linecap="round"/>
+  <line x1="480" y1="185" x2="590" y2="185" stroke="#8a8a8a" stroke-width="3" stroke-dasharray="7 6"/>
+  <line x1="405" y1="220" x2="405" y2="285" stroke="#8a8a8a" stroke-width="3" stroke-dasharray="7 6"/>
+  <line x1="665" y1="220" x2="665" y2="285" stroke="#8a8a8a" stroke-width="3" stroke-dasharray="7 6"/>
+
+  <!-- the boxes -->
+  <g fill="#f6f8fa" stroke="#57606a" stroke-width="1.5">
+    <rect x="30" y="150" width="160" height="70" rx="8"/>
+    <rect x="330" y="150" width="150" height="70" rx="8"/>
+    <rect x="590" y="150" width="150" height="70" rx="8"/>
+    <rect x="330" y="285" width="150" height="50" rx="8"/>
+    <rect x="590" y="285" width="150" height="50" rx="8"/>
+  </g>
+  <g text-anchor="middle" fill="#1f2328">
+    <text x="110" y="181" font-size="14" font-weight="600">Bucket or web server</text>
+    <text x="110" y="201" font-size="12" fill="#57606a">far away, holds the files</text>
+    <text x="405" y="181" font-size="14" font-weight="600">Node</text>
+    <text x="405" y="201" font-size="12" fill="#57606a">machine A</text>
+    <text x="665" y="181" font-size="14" font-weight="600">Node</text>
+    <text x="665" y="201" font-size="12" fill="#57606a">machine B</text>
+    <text x="405" y="315" font-size="13" font-weight="600">DuckDB or Polars</text>
+    <text x="665" y="315" font-size="13" font-weight="600">DuckDB or Polars</text>
+  </g>
+
+  <!-- what each link is -->
+  <g text-anchor="middle" fill="#1f2328" font-size="13">
+    <text x="260" y="112" font-weight="600">https://  encrypted</text>
+    <text x="260" y="130" font-size="12" fill="#57606a">the server must show a</text>
+    <text x="260" y="146" font-size="12" fill="#57606a">certificate the machine trusts</text>
+    <text x="535" y="146" font-weight="600">not encrypted</text>
+  </g>
+  <g fill="#1f2328" font-size="12">
+    <text x="416" y="250" font-weight="600">not encrypted</text>
+    <text x="416" y="266" fill="#57606a">(same machine)</text>
+    <text x="676" y="250" font-weight="600">not</text>
+    <text x="676" y="266" font-weight="600">encrypted</text>
+  </g>
+
+  <!-- what holds everywhere -->
+  <rect x="30" y="360" width="710" height="40" rx="8" fill="#f0ecfd"/>
+  <text x="385" y="385" text-anchor="middle" font-size="13" fill="#1f2328">Everywhere: every block is checked against the name the publisher signed, before it is used or passed on.</text>
+</svg>

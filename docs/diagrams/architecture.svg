@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="680" viewBox="0 0 1000 680" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14" fill="#191919">
+  <title>ChorusDB: the pieces and what moves between them</title>
+  <defs>
+    <marker id="a-grey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#666666"/>
+    </marker>
+    <marker id="a-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3.4" markerHeight="3.4" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#191919"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="680" fill="#ffffff"/>
+  <text x="20" y="30" font-size="18" font-weight="600">ChorusDB: the pieces and what moves between them</text>
+  <text x="20" y="52" fill="#666666">DuckDB or Polars asks the question. ChorusDB brings the bytes, from the nearest machine that has them.</text>
+
+  <!-- zones -->
+  <rect x="355" y="76" width="625" height="164" rx="6" fill="#f7f7f7" stroke="#e0e0e0"/>
+  <text x="369" y="98" fill="#666666">Always on · one program: chorusdb serve</text>
+  <rect x="20" y="268" width="960" height="298" rx="6" fill="#f7f7f7" stroke="#e0e0e0"/>
+  <text x="34" y="290" fill="#666666">A site · machines near each other</text>
+  <text x="34" y="98" fill="#666666">When the data changes</text>
+
+  <!-- machines -->
+  <g>
+    <rect x="35" y="300" width="300" height="252" rx="6" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="49" y="318" fill="#666666" font-size="12">Machine 1</text>
+    <rect x="350" y="300" width="300" height="252" rx="6" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="364" y="318" fill="#666666" font-size="12">Machine 2</text>
+    <rect x="665" y="300" width="300" height="252" rx="6" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="679" y="318" fill="#666666" font-size="12">Machine 3</text>
+  </g>
+
+  <!-- lines first, boxes on top -->
+  <!-- publish to origin: blocks -->
+  <path d="M160 128 L160 114 L840 114 L840 126" fill="none" stroke="#191919" stroke-width="4" stroke-linejoin="round" marker-end="url(#a-ink)"/>
+  <!-- publish to coordinator: new version -->
+  <line x1="285" y1="168" x2="368" y2="168" stroke="#666666" stroke-width="1.5" stroke-dasharray="3 4" marker-end="url(#a-grey)"/>
+  <text x="327" y="160" text-anchor="middle" font-size="12" fill="#666666">new version</text>
+
+  <!-- coordinator to nodes: tiny messages -->
+  <g stroke="#666666" stroke-width="1.5" stroke-dasharray="3 4">
+    <line x1="440" y1="208" x2="230" y2="324"/>
+    <line x1="500" y1="208" x2="470" y2="324"/>
+    <line x1="560" y1="208" x2="792" y2="324"/>
+  </g>
+  <!-- origin to nodes: blocks -->
+  <g stroke="#191919" stroke-width="4" marker-end="url(#a-ink)">
+    <line x1="780" y1="208" x2="276" y2="322"/>
+    <line x1="840" y1="208" x2="564" y2="322"/>
+    <line x1="900" y1="208" x2="851" y2="322"/>
+  </g>
+
+  <!-- top row -->
+  <rect x="35" y="128" width="250" height="80" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+  <text x="160" y="160" text-anchor="middle" font-weight="600">chorusdb publish</text>
+  <text x="160" y="182" text-anchor="middle" fill="#666666" font-size="13">sends only the blocks that changed</text>
+  <text x="160" y="199" text-anchor="middle" fill="#666666" font-size="13">each block named by its hash</text>
+
+  <rect x="370" y="128" width="260" height="80" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+  <text x="500" y="160" text-anchor="middle" font-weight="600">Coordinator</text>
+  <text x="500" y="182" text-anchor="middle" fill="#666666" font-size="13">signs the current version</text>
+  <text x="500" y="199" text-anchor="middle" fill="#666666" font-size="13">knows who has what · holds no data</text>
+
+  <rect x="715" y="128" width="250" height="80" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+  <text x="840" y="160" text-anchor="middle" font-weight="600">Origin</text>
+  <text x="840" y="182" text-anchor="middle" fill="#666666" font-size="13">holds every block · the safety net</text>
+  <text x="840" y="199" text-anchor="middle" fill="#666666" font-size="13">may be far away</text>
+
+  <!-- node to node: blocks -->
+  <g stroke="#191919" stroke-width="4" marker-start="url(#a-ink)" marker-end="url(#a-ink)">
+    <line x1="299" y1="364" x2="386" y2="364"/>
+    <line x1="614" y1="364" x2="701" y2="364"/>
+  </g>
+
+  <!-- nodes -->
+  <g>
+    <rect x="75" y="324" width="220" height="80" rx="4" fill="#ffffff" stroke="#8a8a8a"/>
+    <text x="185" y="356" text-anchor="middle" font-weight="600">chorusdb node</text>
+    <text x="185" y="378" text-anchor="middle" fill="#666666" font-size="13">keeps blocks · checks every one</text>
+    <rect x="390" y="324" width="220" height="80" rx="4" fill="#ffffff" stroke="#8a8a8a"/>
+    <text x="500" y="356" text-anchor="middle" font-weight="600">chorusdb node</text>
+    <text x="500" y="378" text-anchor="middle" fill="#666666" font-size="13">keeps blocks · checks every one</text>
+    <rect x="705" y="324" width="220" height="80" rx="4" fill="#ffffff" stroke="#8a8a8a"/>
+    <text x="815" y="356" text-anchor="middle" font-weight="600">chorusdb node</text>
+    <text x="815" y="378" text-anchor="middle" fill="#666666" font-size="13">keeps blocks · checks every one</text>
+  </g>
+
+  <!-- the door: tools to node -->
+  <g stroke="#666666" stroke-width="1.5" marker-start="url(#a-grey)" marker-end="url(#a-grey)">
+    <line x1="185" y1="408" x2="185" y2="462"/>
+    <line x1="500" y1="408" x2="500" y2="462"/>
+    <line x1="815" y1="408" x2="815" y2="462"/>
+  </g>
+  <text x="197" y="440" font-size="12" fill="#666666">file parts over HTTP</text>
+  <text x="512" y="440" font-size="12" fill="#666666">file parts over HTTP</text>
+  <text x="827" y="440" font-size="12" fill="#666666">file parts over HTTP</text>
+
+  <!-- tools -->
+  <g>
+    <rect x="75" y="466" width="220" height="64" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="185" y="493" text-anchor="middle" font-weight="600">DuckDB</text>
+    <text x="185" y="514" text-anchor="middle" fill="#666666" font-size="13">a person writing SQL</text>
+    <rect x="390" y="466" width="220" height="64" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="500" y="493" text-anchor="middle" font-weight="600">Polars</text>
+    <text x="500" y="514" text-anchor="middle" fill="#666666" font-size="13">a notebook</text>
+    <rect x="705" y="466" width="220" height="64" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="815" y="493" text-anchor="middle" font-weight="600">Ten agents</text>
+    <text x="815" y="514" text-anchor="middle" fill="#666666" font-size="13">all sharing this one node</text>
+  </g>
+
+  <!-- legend -->
+  <line x1="20" y1="594" x2="64" y2="594" stroke="#191919" stroke-width="4"/>
+  <text x="74" y="599" font-size="13">blocks (the bulk of the data)</text>
+  <line x1="290" y1="594" x2="334" y2="594" stroke="#666666" stroke-width="1.5" stroke-dasharray="3 4"/>
+  <text x="344" y="599" font-size="13">tiny messages: current version, who has what</text>
+  <line x1="660" y1="594" x2="704" y2="594" stroke="#666666" stroke-width="1.5" marker-start="url(#a-grey)" marker-end="url(#a-grey)"/>
+  <text x="714" y="599" font-size="13">inside one machine</text>
+  <text x="20" y="631" font-size="13">Each piece is its own program with its own folder on disk. Tested as separate programs on one machine; not yet tried on machines far apart.</text>
+  <text x="20" y="660" fill="#666666" font-size="13">A node asks whichever source has been answering soonest, so a near neighbour beats a far origin. Blocks never pass through the coordinator.</text>
+</svg>

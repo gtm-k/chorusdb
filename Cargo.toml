@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/engine", "crates/net", "crates/node", "crates/experiments", "crates/chorusdb"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/gtm-k/chorusdb"
+
+[workspace.dependencies]
+blake3 = { version = "1.8", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
+
+# Dependencies (hashing, signatures) are always built optimised so tests stay fast.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3

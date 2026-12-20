@@ -1,0 +1,274 @@
+//! From "bytes of a file at a version" to verified blocks.
+//!
+//! A [`Reader`] sits between the HTTP door and one node. It asks the node
+//! for blobs by name (the node fetches them from other nodes or the origin
+//! and verifies each one), decodes catalogs and file lists with
+//! `chorusdb_core::files`, and writes out exactly the bytes asked for.
+//!
+//! Every byte it writes comes out of a `VerifiedBlob` that was checked
+//! against a name taken from a file list, which was checked against a name
+//! taken from a catalog, which was named by a head signed by the
+//! coordinator.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{self, Write};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chorusdb_core::{Catalog, FileList, Hash, Head, VerifiedBlob};
+use chorusdb_net::tcp::Door;
+use chorusdb_node::client::{Local, Reply};
+
+use crate::source::{Places, SourceStats};
+
+/// Blocks asked of the node in one go while streaming a range. Bounds the
+/// memory one request holds to this many blocks.
+const WINDOW: usize = 8;
+
+/// Why a read failed.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The node has stopped or did not answer in time.
+    NodeGone,
+    /// The node has not learned of any version yet.
+    NoVersion,
+    /// The swarm could not supply a blob (the origin does not have it).
+    Unavailable(String),
+    /// A catalog or file list did not decode, or a block did not fit its
+    /// file list. The data published under this version is not usable.
+    Damaged(String),
+    /// The bytes asked for are not inside the file.
+    OutOfRange,
+    /// Writing to the reader failed (it went away).
+    Io(io::Error),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::NodeGone => write!(f, "the node did not answer"),
+            ReadError::NoVersion => write!(f, "the node knows no version yet"),
+            ReadError::Unavailable(why) => write!(f, "not available: {why}"),
+            ReadError::Damaged(why) => write!(f, "damaged: {why}"),
+            ReadError::OutOfRange => write!(f, "range is outside the file"),
+            ReadError::Io(e) => write!(f, "write failed: {e}"),
+        }
+    }
+}
+
+/// A file at one version.
+#[derive(Clone)]
+pub struct File {
+    /// The name of the file's list. It changes exactly when the file's
+    /// bytes (or its block size) change, so it serves as the file's tag.
+    pub tag: Hash,
+    /// The file's blocks.
+    pub list: Arc<FileList>,
+}
+
+/// Reads files through one node.
+pub struct Reader {
+    door: Door,
+    timeout: Duration,
+    /// Catalog name of each version this reader has seen.
+    versions: Mutex<BTreeMap<u64, Hash>>,
+    catalogs: Mutex<BTreeMap<Hash, Arc<Catalog>>>,
+    lists: Mutex<BTreeMap<Hash, Arc<FileList>>>,
+    /// In a swarm whose files stay at a web address: where the node looks
+    /// up the place of each block, and what it says went wrong there.
+    source: Option<(Arc<Places>, Arc<SourceStats>)>,
+}
+
+impl Reader {
+    /// A reader on the node behind `door`. A request the node has not
+    /// answered after `timeout` fails with [`ReadError::NodeGone`].
+    pub fn new(door: Door, timeout: Duration) -> Reader {
+        Reader {
+            door,
+            timeout,
+            versions: Mutex::new(BTreeMap::new()),
+            catalogs: Mutex::new(BTreeMap::new()),
+            lists: Mutex::new(BTreeMap::new()),
+            source: None,
+        }
+    }
+
+    /// For a node that reads its blocks from a web address
+    /// ([`crate::source`]): tell `places` where the blocks of every file
+    /// lie, as soon as a reader asks for the file by its path.
+    pub fn noting(mut self, places: Arc<Places>, stats: Arc<SourceStats>) -> Reader {
+        self.source = Some((places, stats));
+        self
+    }
+
+    /// Take in that `file` is the file at `path`.
+    pub fn note_place(&self, path: &str, file: &File) {
+        if let Some((places, _)) = &self.source {
+            places.note(path, file.tag, &file.list);
+        }
+    }
+
+    fn ask<T: Send + 'static>(&self, make: impl FnOnce(Reply<T>) -> Local) -> Result<T, ReadError> {
+        let (tx, rx) = mpsc::channel();
+        let reply: Reply<T> = Box::new(move |answer| {
+            let _ = tx.send(answer);
+        });
+        if !self.door.send(Box::new(make(reply))) {
+            return Err(ReadError::NodeGone);
+        }
+        rx.recv_timeout(self.timeout).map_err(|_| ReadError::NodeGone)
+    }
+
+    /// The newest version the node knows. With `fresh` the node asks the
+    /// coordinator first (the check before a question).
+    pub fn head(&self, fresh: bool) -> Result<Head, ReadError> {
+        let head = self.ask(|reply| Local::Head { fresh, reply })?.ok_or(ReadError::NoVersion)?;
+        self.versions.lock().unwrap().insert(head.version, head.manifest);
+        Ok(head)
+    }
+
+    /// Verified blobs, in the order asked for.
+    pub fn blobs(&self, blobs: Vec<(Hash, Option<u32>)>) -> Result<Vec<VerifiedBlob>, ReadError> {
+        let n = blobs.len();
+        let got = self.ask(|reply| Local::Need { blobs, reply })?.map_err(|why| {
+            // The node only knows that the block did not come. Why the web
+            // address could not supply it is what the reader needs to hear.
+            match self.source.as_ref().and_then(|(_, stats)| stats.last_error()) {
+                Some(said) => ReadError::Unavailable(format!("{why}; {said}")),
+                None => ReadError::Unavailable(why),
+            }
+        })?;
+        if got.len() != n {
+            return Err(ReadError::Damaged("the node handed over the wrong number of blobs".into()));
+        }
+        Ok(got)
+    }
+
+    /// The catalog named `name`.
+    pub fn catalog(&self, name: Hash) -> Result<Arc<Catalog>, ReadError> {
+        if let Some(c) = self.catalogs.lock().unwrap().get(&name) {
+            return Ok(c.clone());
+        }
+        let blob = self.blobs(vec![(name, None)])?.remove(0);
+        let catalog = Catalog::decode(&blob).map_err(|e| ReadError::Damaged(format!("catalog {name:?}: {e:?}")))?;
+        let catalog = Arc::new(catalog);
+        self.catalogs.lock().unwrap().insert(name, catalog.clone());
+        Ok(catalog)
+    }
+
+    /// The catalog of `version`, if this reader has seen that version.
+    pub fn catalog_of(&self, version: u64) -> Result<Option<Arc<Catalog>>, ReadError> {
+        let mut name = self.versions.lock().unwrap().get(&version).copied();
+        if name.is_none() {
+            // Perhaps it is the current one and nobody has asked yet.
+            let head = self.head(true)?;
+            name = (head.version == version).then_some(head.manifest);
+        }
+        name.map(|n| self.catalog(n)).transpose()
+    }
+
+    /// The file list named `tag`.
+    pub fn file(&self, tag: Hash) -> Result<File, ReadError> {
+        if let Some(list) = self.lists.lock().unwrap().get(&tag) {
+            return Ok(File { tag, list: list.clone() });
+        }
+        let blob = self.blobs(vec![(tag, None)])?.remove(0);
+        let list = FileList::decode(&blob).map_err(|e| ReadError::Damaged(format!("file list {tag:?}: {e:?}")))?;
+        let list = Arc::new(list);
+        self.lists.lock().unwrap().insert(tag, list.clone());
+        Ok(File { tag, list })
+    }
+
+    /// The file at `path` in `catalog`, or `None` if the version has no
+    /// such file.
+    pub fn file_at(&self, catalog: &Catalog, path: &str) -> Result<Option<File>, ReadError> {
+        let Some(entry) = catalog.find(path) else { return Ok(None) };
+        let file = self.file(entry.list)?;
+        if file.list.len() != entry.len {
+            return Err(ReadError::Damaged(format!("{path}: the catalog and the file list disagree on its length")));
+        }
+        self.note_place(path, &file);
+        Ok(Some(file))
+    }
+
+    /// Look up a conditional read by both path and tag. A previously seen
+    /// signed catalog is sufficient to finish a read across a publication,
+    /// even when the coordinator is temporarily unavailable.
+    pub(crate) fn file_matching(&self, path: &str, tags: &[Hash]) -> Result<Option<File>, ReadError> {
+        if tags.is_empty() {
+            return Ok(None);
+        }
+        let matches = |c: &Catalog| c.find(path).is_some_and(|entry| tags.contains(&entry.list));
+        let known = {
+            let versions = self.versions.lock().unwrap();
+            let catalogs = self.catalogs.lock().unwrap();
+            versions.values().rev().filter_map(|name| catalogs.get(name)).find(|c| matches(c)).cloned()
+        };
+        if let Some(catalog) = known {
+            return self.file_at(&catalog, path);
+        }
+        // A different node may have supplied the tag. Only a signed head
+        // can establish that this path has the requested file.
+        let catalog = self.catalog(self.head(true)?.manifest)?;
+        if !matches(&catalog) {
+            return Ok(None);
+        }
+        self.file_at(&catalog, path)
+    }
+
+    /// Write bytes `first..=last` of `file` to `out`.
+    ///
+    /// Ensures: on `Ok`, exactly `last - first + 1` bytes were written and
+    /// each came from a block that was verified against its name and
+    /// checked against the file list.
+    pub fn read(&self, file: &File, first: u64, last: u64, out: &mut dyn Write) -> Result<(), ReadError> {
+        self.prepare(file, None, first, last)?(out)
+    }
+
+    /// Check the start of a range before the HTTP door sends its status.
+    /// The returned writer keeps those verified blocks and streams the rest
+    /// a window at a time, without a second trip through the disk cache.
+    pub(crate) fn prepare<'a>(
+        &'a self,
+        file: &'a File,
+        path: Option<&'a str>,
+        first: u64,
+        last: u64,
+    ) -> Result<impl FnOnce(&mut dyn Write) -> Result<(), ReadError> + 'a, ReadError> {
+        let list = &file.list;
+        let blocks = list.blocks_for(first, last).map_err(|_| ReadError::OutOfRange)?;
+        let size = list.block_size() as u64;
+        let fetch = move |range: std::ops::Range<usize>| {
+            if let (Some((places, _)), Some(path)) = (&self.source, path) {
+                places.note_range(path, list, range.clone());
+            }
+            let wanted = range.clone().map(|i| (list.blocks()[i], list.block_len(i))).collect();
+            let blobs = self.blobs(wanted)?;
+            for (i, blob) in range.zip(&blobs) {
+                list.check_block(i, blob).map_err(|e| ReadError::Damaged(format!("block {i}: {e:?}")))?;
+            }
+            Ok::<_, ReadError>(blobs)
+        };
+        // Cover up to one block's worth of bytes before sending headers.
+        // An unaligned range can straddle two blocks. Finish both here.
+        let mut next = blocks.start;
+        let mut upto = (next + 1 + usize::from(!first.is_multiple_of(size))).min(blocks.end);
+        let mut window = fetch(next..upto)?;
+        Ok(move |out: &mut dyn Write| loop {
+            for (i, blob) in (next..upto).zip(window) {
+                let start = i as u64 * size;
+                let from = first.saturating_sub(start) as usize;
+                let to = (last - start).min(blob.len() as u64 - 1) as usize;
+                out.write_all(&blob.bytes()[from..=to]).map_err(ReadError::Io)?;
+            }
+            if upto == blocks.end {
+                return Ok(());
+            }
+            next = upto;
+            upto = (next + WINDOW).min(blocks.end);
+            window = fetch(next..upto)?;
+        })
+    }
+}

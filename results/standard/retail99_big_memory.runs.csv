@@ -1,0 +1,3 @@
+suite,arm,clients,seed,origin_mbit,origin_delay_ms,ramp_s,think_s,passes,threads,memory_mb,one_first,data_bytes,origin_bytes,peer_bytes,failed_checks,wrong,asked,expected,median_question_s,median_client_s,first_client_s,took_s
+retail99,direct,1,1,50,100,20.0,0.5,1,2,8000,0,388222873,289542041,0,0,0,100,100,0.7473,123.051,,168.5
+retail99,swarm,1,1,50,100,20.0,0.5,1,2,8000,0,388222873,347347313,0,0,0,100,100,0.0792,73.217,,120.3

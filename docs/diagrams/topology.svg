@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="560" viewBox="0 0 980 560" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14" fill="#191919">
+  <title>Where the pieces sit and what moves between them</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#666666"/>
+    </marker>
+    <marker id="arrow-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3.4" markerHeight="3.4" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#191919"/>
+    </marker>
+  </defs>
+  <rect width="980" height="560" fill="#ffffff"/>
+  <text x="20" y="30" font-size="18" font-weight="600">Where the pieces sit and what moves between them</text>
+  <text x="20" y="52" fill="#666666">A person talks to a node. A node can run on a server machine or on the person's own machine.</text>
+
+  <!-- not built: the hop between a person and a node -->
+  <rect x="20" y="72" width="268" height="388" rx="6" fill="#fff4de"/>
+  <text x="34" y="96" font-weight="600">People and their tools</text>
+  <g>
+    <rect x="34" y="118" width="170" height="40" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="119" y="143" text-anchor="middle">User A · browser</text>
+    <rect x="34" y="172" width="170" height="40" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="119" y="197" text-anchor="middle">User B · BI tool</text>
+    <rect x="34" y="262" width="170" height="40" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="119" y="287" text-anchor="middle">User C · notebook</text>
+    <rect x="34" y="372" width="170" height="40" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="119" y="397" text-anchor="middle">User D · command line</text>
+  </g>
+  <text x="34" y="446" fill="#666666" font-size="13">Shaded: not built yet</text>
+
+  <!-- machines -->
+  <g fill="#fafafa" stroke="#d9d9d9">
+    <rect x="318" y="100" width="250" height="130" rx="6"/>
+    <rect x="318" y="244" width="250" height="100" rx="6"/>
+    <rect x="318" y="358" width="250" height="100" rx="6"/>
+  </g>
+  <g fill="#666666" font-size="13">
+    <text x="330" y="120">Server machine 1</text>
+    <text x="330" y="264">Server machine 2</text>
+    <text x="330" y="378">User D's laptop</text>
+  </g>
+  <g>
+    <rect x="348" y="134" width="190" height="78" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="443" y="166" text-anchor="middle" font-weight="600">Node</text>
+    <text x="443" y="188" text-anchor="middle" fill="#666666" font-size="13">chunk cache · query engine</text>
+    <rect x="348" y="274" width="190" height="56" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="443" y="307" text-anchor="middle" font-weight="600">Node</text>
+    <rect x="348" y="388" width="190" height="56" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+    <text x="443" y="421" text-anchor="middle" font-weight="600">Node</text>
+  </g>
+
+  <!-- always on -->
+  <rect x="700" y="100" width="260" height="358" rx="6" fill="#fafafa" stroke="#d9d9d9"/>
+  <text x="712" y="120" fill="#666666" font-size="13">Always on</text>
+  <rect x="724" y="140" width="212" height="78" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+  <text x="830" y="172" text-anchor="middle" font-weight="600">Coordinator</text>
+  <text x="830" y="194" text-anchor="middle" fill="#666666" font-size="13">signs the head · who has what</text>
+  <rect x="724" y="352" width="212" height="78" rx="4" fill="#ffffff" stroke="#c2c2c2"/>
+  <text x="830" y="384" text-anchor="middle" font-weight="600">Origin</text>
+  <text x="830" y="406" text-anchor="middle" fill="#666666" font-size="13">holds every chunk</text>
+
+  <!-- questions and answers: thin -->
+  <g stroke="#666666" stroke-width="1.5" fill="none" marker-end="url(#arrow)" marker-start="url(#arrow)">
+    <path d="M204 138 L348 160"/>
+    <path d="M204 192 L348 184"/>
+    <path d="M204 282 L348 300"/>
+    <path d="M204 392 L348 414"/>
+  </g>
+
+  <!-- head, who has what: dotted -->
+  <g stroke="#666666" stroke-width="1.5" stroke-dasharray="2 5" stroke-linecap="round" fill="none">
+    <path d="M538 160 L724 170"/>
+    <path d="M538 290 L724 186"/>
+    <path d="M538 404 L724 202"/>
+  </g>
+
+  <!-- chunks: thick -->
+  <g stroke="#191919" stroke-width="4" fill="none" marker-end="url(#arrow-ink)" marker-start="url(#arrow-ink)">
+    <path d="M500 212 L500 274"/>
+    <path d="M500 330 L500 388"/>
+  </g>
+  <g stroke="#191919" stroke-width="4" fill="none" marker-start="url(#arrow-ink)">
+    <path d="M538 196 L724 372"/>
+    <path d="M538 314 L724 390"/>
+    <path d="M538 428 L724 408"/>
+  </g>
+
+  <!-- legend -->
+  <g font-size="13">
+    <path d="M20 500 L64 500" stroke="#666666" stroke-width="1.5" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+    <text x="74" y="504">a question and its answer (small)</text>
+    <path d="M330 500 L374 500" stroke="#191919" stroke-width="4"/>
+    <text x="384" y="504">chunks (the bulk of the data)</text>
+    <path d="M610 500 L654 500" stroke="#666666" stroke-width="1.5" stroke-dasharray="2 5" stroke-linecap="round"/>
+    <text x="664" y="504">the head and "who has what" (tiny)</text>
+    <text x="20" y="534" fill="#666666">Chunks move between nodes, and from the origin to nodes. They never reach a person's tool, and never pass through the coordinator.</text>
+  </g>
+</svg>

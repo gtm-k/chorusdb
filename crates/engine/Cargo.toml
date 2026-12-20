@@ -1,0 +1,11 @@
+[package]
+name = "chorusdb-engine"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tiny columnar query engine and seedable synthetic data generator."
+
+[dependencies]
+chorusdb-core = { path = "../core" }

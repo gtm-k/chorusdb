@@ -1,0 +1,22 @@
+%%{init: {"theme": "base", "fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "sequence": {"mirrorActors": false, "messageMargin": 30, "actorFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "noteFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "messageFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif"}, "themeVariables": {"fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "fontSize": "14px", "primaryColor": "#ffffff", "primaryBorderColor": "#c2c2c2", "primaryTextColor": "#191919", "lineColor": "#666666", "secondaryColor": "#f5f5f5", "tertiaryColor": "#ffffff", "noteBkgColor": "#f5f5f5", "noteBorderColor": "#d9d9d9", "noteTextColor": "#191919", "actorBkg": "#ffffff", "actorBorder": "#c2c2c2", "actorTextColor": "#191919", "signalColor": "#666666", "signalTextColor": "#191919", "labelBoxBkgColor": "#ffffff", "labelBoxBorderColor": "#c2c2c2", "labelTextColor": "#191919", "loopTextColor": "#191919", "sequenceNumberColor": "#ffffff", "clusterBkg": "#fafafa", "clusterBorder": "#d9d9d9", "edgeLabelBackground": "#ffffff"}}}%%
+sequenceDiagram
+    autonumber
+    participant S as Your data
+    participant L as Loader
+    participant O as Origin
+    participant C as Coordinator
+    participant N as Nodes
+    rect rgb(255, 244, 222)
+    S->>L: rows from a CSV file, a Parquet file<br/>or a database query
+    Note over L: Sort by the column people filter on (often the date).
+    end
+    Note over L: Cut into groups of 16,384 rows: one chunk per column per group.<br/>Name each chunk by the hash of its bytes.<br/>Write the manifest: chunk names, row counts, min and max per column.
+    L->>O: store the chunks and the manifest
+    O-->>L: stored
+    L->>C: commit this manifest as the next version
+    C->>O: do you hold this manifest<br/>and everything it lists?
+    O-->>C: yes, and its statistics are true
+    Note over C: Sign the head: version 1 is this manifest.
+    C-->>L: committed
+    L->>N: the head is version 1 (passed on from node to node)
+    Note over S,N: Shaded steps are not built yet: today the table comes from a built-in generator.<br/>Adding rows later (appending) is not built either.

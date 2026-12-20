@@ -1,0 +1,28 @@
+%%{init: {"theme": "base", "fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "sequence": {"mirrorActors": false, "messageMargin": 30, "actorFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "noteFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "messageFontFamily": "system-ui, -apple-system, Segoe UI, sans-serif"}, "themeVariables": {"fontFamily": "system-ui, -apple-system, Segoe UI, sans-serif", "fontSize": "14px", "primaryColor": "#ffffff", "primaryBorderColor": "#c2c2c2", "primaryTextColor": "#191919", "lineColor": "#666666", "secondaryColor": "#f5f5f5", "tertiaryColor": "#ffffff", "noteBkgColor": "#f5f5f5", "noteBorderColor": "#d9d9d9", "noteTextColor": "#191919", "actorBkg": "#ffffff", "actorBorder": "#c2c2c2", "actorTextColor": "#191919", "signalColor": "#666666", "signalTextColor": "#191919", "labelBoxBkgColor": "#ffffff", "labelBoxBorderColor": "#c2c2c2", "labelTextColor": "#191919", "loopTextColor": "#191919", "sequenceNumberColor": "#ffffff", "clusterBkg": "#fafafa", "clusterBorder": "#d9d9d9", "edgeLabelBackground": "#ffffff"}}}%%
+sequenceDiagram
+    autonumber
+    participant U as DuckDB or Polars<br/>(on your machine)
+    participant N as Your node<br/>(a local address)
+    participant C as Coordinator
+    participant S as Other nodes<br/>or the origin
+    rect rgb(255, 244, 222)
+    U->>N: where is table "sales" now?
+    end
+    N->>C: what is the newest head?
+    C-->>N: signed head, version 7
+    rect rgb(255, 244, 222)
+    N-->>U: a file address for version 7
+    U->>N: read the last bytes of the file
+    N-->>U: the file's own index: which columns<br/>and row groups sit where, with min and max
+    Note over U: The engine works out which parts of the file<br/>the question needs. It never asks for the rest.
+    U->>N: read bytes 1,200,000 to 1,460,000 (and so on)
+    end
+    Note over N: Turn the byte range into blocks named by their hash.<br/>Blocks already in the cache need no network.
+    N->>S: send block X (whichever source answers soonest)
+    S-->>N: block X
+    Note over N: Check each block against its name and keep it.
+    rect rgb(255, 244, 222)
+    N-->>U: the bytes asked for
+    end
+    Note over U: The engine computes the answer here,<br/>on your processor, in SQL or as a data frame.
+    Note over U,S: Shaded steps are proposed, not built. Steps 2, 3, 8 and 9 run today.<br/>Every read uses the version 7 address, so one question never mixes two versions.

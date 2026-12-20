@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Formatting and lints are checked with one fixed Rust version, so that a
+  # new compiler release cannot fail a change that did not touch the code.
+  # Building and testing use the newest stable Rust.
+  LINT_RUST: "1.97.0"
+
+jobs:
+  rust:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build
+        run: cargo build --workspace --release --locked
+      - name: Tests
+        run: cargo test --workspace --release --locked
+
+  lint:
+    name: Formatting and lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the fixed Rust version
+        run: |
+          rustup toolchain install "$LINT_RUST" --profile minimal --component clippy,rustfmt
+          rustup default "$LINT_RUST"
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
+
+  end-to-end:
+    name: Real DuckDB and Polars through real nodes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install DuckDB and Polars
+        run: pip install duckdb polars
+      - name: Build the program
+        run: cargo build --release --locked -p chorusdb
+      - name: Separate programs, a node killed and restarted, a change published
+        run: python3 examples/orders22/separate.py --chorusdb target/release/chorusdb --sf 0.1
+      - name: Loader
+        run: python3 examples/load/check.py --chorusdb target/release/chorusdb
+      - name: File lists and s3:// patterns
+        run: python3 examples/patterns/check.py --chorusdb target/release/chorusdb
+      - name: The Python helper
+        run: python3 python/check.py --chorusdb target/release/chorusdb

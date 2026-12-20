@@ -1,0 +1,12 @@
+[package]
+name = "chorusdb-core"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Trusted core: chunk verification, manifest and head logic. No I/O, no async."
+
+[dependencies]
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }

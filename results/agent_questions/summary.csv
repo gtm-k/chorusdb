@@ -1,0 +1,7 @@
+group,same_by,agents,questions,other,flying,own,share_count,share_count_with_flying,share_seconds,share_live_bytes,bytes_without,bytes_with,share_bytes_saved,answer_bytes,share_one_after_another
+same,text,10,158,1,4,0,0.0063,0.0316,0.0016,0.0138,761322973,759226071,0.0028,250,0.0316
+same,tree,10,158,1,4,0,0.0063,0.0316,0.0016,0.0138,761322973,759226071,0.0028,250,0.0316
+same,answer,10,158,6,9,0,0.038,0.0949,0.0076,0.0383,761322973,759226996,0.0028,1175,0.0949
+split,text,10,59,0,0,0,0.0,0.0,0.0,0.0,547902402,547902402,0.0,0,0.0
+split,tree,10,59,0,0,0,0.0,0.0,0.0,0.0,547902402,547902402,0.0,0,0.0
+split,answer,10,59,0,0,0,0.0,0.0,0.0,0.0,547902402,547902402,0.0,0,0.0

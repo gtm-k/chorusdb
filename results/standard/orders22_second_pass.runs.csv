@@ -1,0 +1,7 @@
+suite,arm,clients,seed,origin_mbit,origin_delay_ms,ramp_s,think_s,passes,threads,memory_mb,one_first,data_bytes,origin_bytes,peer_bytes,failed_checks,wrong,asked,expected,median_question_s,median_client_s,first_client_s,took_s
+orders22,local,1,1,50,100,20.0,0.5,2,2,600,0,323362371,0,0,0,0,45,45,0.1052,2.907,,34.3
+orders22,direct,1,1,50,100,20.0,0.5,2,2,600,0,323362371,209448515,0,0,0,45,45,0.7345,54.258,,93.0
+orders22,swarm,1,1,50,100,20.0,0.5,2,2,600,0,323362371,280381740,0,0,0,45,45,0.1523,50.149,,82.7
+orders22,local,5,1,50,100,20.0,0.5,2,2,600,0,323362371,0,0,0,0,225,225,0.1048,2.842,,46.4
+orders22,direct,5,1,50,100,20.0,0.5,2,2,600,0,323362371,1048147791,0,0,0,225,225,1.1952,163.988,,215.2
+orders22,swarm,5,1,50,100,20.0,0.5,2,2,600,0,323362371,280382581,1121526119,0,0,225,225,0.1158,43.183,,83.4

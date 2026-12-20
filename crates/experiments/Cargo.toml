@@ -1,0 +1,14 @@
+[package]
+name = "chorusdb-experiments"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experiment harness: scenarios, metrics, charts."
+
+[dependencies]
+chorusdb-core = { path = "../core" }
+chorusdb-engine = { path = "../engine" }
+chorusdb-net = { path = "../net" }
+chorusdb-node = { path = "../node" }
