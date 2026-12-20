@@ -140,6 +140,9 @@ fn a_reader_can_ask_which_files_there_are() {
     assert_eq!(http(addr, "GET", "/v/1/sales/2024.parquet", &[]).body, files[3].1);
     assert!(text("/v/?list-type=2&delimiter=%2F").contains("<CommonPrefixes><Prefix>1/</Prefix>"));
     assert!(keys("/v/?list-type=2&prefix=9%2F").is_empty(), "a version this node does not know holds nothing");
+    let unknown = http(addr, "GET", "/v/9/sales/2024.parquet", &[]);
+    assert_eq!(unknown.status, 404);
+    assert!(String::from_utf8_lossy(&unknown.body).contains("does not know that version"), "the reason is given");
 
     assert_eq!(http(addr, "GET", "/latest/?list-type=2&prefix=%zz", &[]).status, 400);
     assert_eq!(http(addr, "POST", "/latest/?list-type=2", &[]).status, 405);

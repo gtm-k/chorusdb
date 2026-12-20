@@ -13,9 +13,10 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
 The first release, as an experimental research preview. It has been run
 on one machine only (Linux), with a made-up slow link between the parts,
 and its commands and formats may still change without notice. Reading is
-open to anyone who can reach a node, and nothing is encrypted. What it
-cannot do yet is listed under "Limits today" in the
-[README](README.md). This section says what you can do with it.
+open to anyone who can reach a node, and nothing that passes between
+ChorusDB's own programs is encrypted. What it cannot do yet is listed
+under "Limits today" in the [README](README.md). This section says what
+you can do with it.
 
 ### Added
 
@@ -55,7 +56,8 @@ cannot do yet is listed under "Limits today" in the
   a bucket, at an `http://` or `https://` address that can be read without
   signing in. `chorusdb index` reads them once and copies nothing.
   `--source-mbit` says how much that server can send, so that a block
-  crosses a slow link once and not once per node.
+  another node is already fetching is taken from that node and not
+  fetched over the slow link again.
 - **See what a node has done.** The page at a node's own address shows
   how many bytes it took from other nodes and from the origin, how many
   it served, and whether any block failed its check.

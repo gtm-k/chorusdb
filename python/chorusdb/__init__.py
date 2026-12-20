@@ -114,6 +114,8 @@ class Swarm:
 
         Everything asked through the result comes from that one version,
         however many files it touches and whatever is published meanwhile.
+        A version given by number must be one this node has read since it
+        started: a node cannot look up an older one.
         """
         return Swarm(self.http, None, self.version() if version is None else int(version))
 
@@ -201,7 +203,7 @@ def local(folder, *, nodes=2, port=None, program=None):
 
     Returns the first node. Nothing is kept when it stops.
     """
-    args = [_program(program), "local", str(folder), "--nodes", str(nodes)]
+    args = [_program(program), "local", os.path.expanduser(str(folder)), "--nodes", str(nodes)]
     if port:
         args += ["--port", str(port)]
     proc, _, lines = _start(args)

@@ -47,9 +47,16 @@ def main():
         time.sleep(1.2)                   # a running `chorusdb serve` reads its list of writers again within a second
         try:
             join = dict(program=args.chorusdb, key=facts["key"])
+            yours = os.environ.get("HOME")
             os.environ["HOME"] = home     # so that "~" below is the scratch home, not yours
-            with chorusdb.join(facts["join"], **join) as one, \
-                    chorusdb.join(facts["join"], cache="~/blocks", **join) as two:
+            try:
+                second = chorusdb.join(facts["join"], cache="~/blocks", **join)
+            finally:                      # DuckDB looks for its extensions under the real home
+                if yours is None:
+                    del os.environ["HOME"]
+                else:
+                    os.environ["HOME"] = yours
+            with chorusdb.join(facts["join"], **join) as one, second as two:
                 print(one)
                 check("the file list", sorted(one.files())[0][0], "five.parquet")
                 check("the number of files", len(one.files()), 1 + len(by_year))

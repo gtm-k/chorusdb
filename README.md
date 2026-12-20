@@ -325,7 +325,8 @@ they read, which is what ChorusDB already passes between nodes.
 ## Limits today
 
 - **Reading is open.** Anyone who can reach a node or the serving machine
-  can read the data. There is no encryption. Only writers the operator
+  can read the data. Nothing that passes between ChorusDB's own programs
+  is encrypted. Only writers the operator
   has allowed can change anything. See [SECURITY.md](SECURITY.md).
 - **Tested on one machine.** The pieces run as separate programs that
   talk over real TCP, but they have not yet been run between machines
@@ -344,8 +345,8 @@ they read, which is what ChorusDB already passes between nodes.
 - **A node reads only the versions it has seen.** `/v/<number>/` works
   for the current version and for each version the node read while that
   version was current. A node that joined or restarted later answers
-  "this node does not know that version", although the serving machine
-  still holds the blocks.
+  "this node does not know that version" (an `s3://` pattern finds no
+  files there), although the serving machine still holds the blocks.
 - **Files left at a web address must be readable without signing in.**
   `http://` and `https://` both work; private buckets do not yet.
   `https://` was tested against servers on one machine (two different

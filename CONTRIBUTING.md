@@ -55,9 +55,9 @@ They need `pip install duckdb polars`.
 1. **No new dependencies without asking first.** What the project is
    about is written here: the block format, the file lists, the
    protocol, the cache and the engine. Standards that somebody else
-   defines come from an established library, and there are four:
-   `blake3` for hashing, `ed25519-dalek` for signatures, `rustls` (with
-   `rustls-native-certs`) for reading `https://` addresses, and
+   defines come from an established library, and there are five:
+   `blake3` for hashing, `ed25519-dalek` for signatures, `rustls` and
+   `rustls-native-certs` for reading `https://` addresses, and
    `roxmltree` for reading the XML list a bucket answers with. Open an
    issue and say what the dependency is for before you add one.
 2. **Never write your own cryptography.** Hashing, signatures and TLS

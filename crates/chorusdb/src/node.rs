@@ -263,6 +263,9 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
 
     let listener = listen_on(options.listen, "--listen HOST:PORT")?;
     let listen = listener.local_addr()?;
+    // Before joining: a node that cannot open its readers' address must
+    // not leave its name in the swarm's address book.
+    let readers = listen_on(options.http, "--http HOST:PORT")?;
     let (id, book) = Remote::join(options.join, listen.port())?;
 
     let tuning = match options.sharing {
@@ -299,14 +302,8 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
     if let Some(results) = results {
         results.deliver_through(endpoint.door());
     }
-    let door = NodeDoor::open_reading(
-        listen_on(options.http, "--http HOST:PORT")?,
-        endpoint.door(),
-        report.clone(),
-        format!("node {id}"),
-        options.timeout,
-        view,
-    )?;
+    let door =
+        NodeDoor::open_reading(readers, endpoint.door(), report.clone(), format!("node {id}"), options.timeout, view)?;
     let source = address.map(|address| address.to_string());
     Ok(RunningNode { id, http: door.addr(), listen, found_in_cache, report, source, door, endpoint })
 }

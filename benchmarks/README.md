@@ -13,7 +13,7 @@ data reached four ways, and two more that are run only when named:
 | `local` | The files on the client's own disk. No network. The floor. |
 | `direct` | DuckDB reads from one plain web server far away, with HTTP range requests. What people do today. |
 | `origin-only` | Each client has its own ChorusDB node, and nodes may fetch only from the far origin. |
-| `swarm` | The same, and nodes fetch from each other first. |
+| `swarm` | The same, and nodes also fetch from each other: each block from the source that has been answering soonest. |
 | `bucket` | The files stay on the plain far web server of `direct` (`chorusdb serve --source`). Each client has its own node, which reads blocks from that server or from another node. Nothing is copied to an origin beforehand. The serving program is told how much the far server can send (`--source-mbit`), as the origin of `swarm` knows its own link. |
 | `bucket-uncounted` | The same, and nobody is told what the far server can send. |
 

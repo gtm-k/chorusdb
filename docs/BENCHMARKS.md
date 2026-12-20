@@ -95,7 +95,7 @@ here. ClickBench's sentence is from the README of its repository,
 | Own disk | The files on the client's own disk. No network. The floor: nothing can be faster. |
 | Plain web server | DuckDB reads from one web server far away with HTTP range requests. What people do today with a bucket. |
 | ChorusDB, sharing switched off | Each client has its own node, and nodes may fetch only from the far origin. |
-| ChorusDB swarm | The same, and nodes fetch from each other first. |
+| ChorusDB swarm | The same, and nodes also fetch from each other: each block from the source that has been answering soonest. |
 
 **The far link** is the same in the last three and is made up: 50 Mbit/s
 in total, whoever asks and however many connections they open, and every
@@ -224,8 +224,8 @@ agents: somebody was there before you.
 comparable to published TPC-H Benchmark results, as this implementation
 does not comply with all requirements of the TPC-H Benchmark.</sub>
 
-- **In the swarm, the first client waits 50 s and everyone after it 3 to
-  4 s.** The origin sends nothing more: all 280 MB are already in the
+- **In the swarm, the first client waits 50 s and everyone after it 3.5
+  to 4 s (11 s at twenty clients).** The origin sends nothing more: all 280 MB are already in the
   first client's cache, and the others take them from there and from each
   other.
 - **With the plain web server, having been there first helps nobody.**

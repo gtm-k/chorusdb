@@ -11,7 +11,8 @@
 //!   are then certain to come from one version. The node answers for the
 //!   current version and for each version it has read since it started
 //!   ([`crate::reader::Reader::catalog_of`]); for any other it says that
-//!   it does not know that version.
+//!   it does not know that version, and lists no files there when asked
+//!   the way an S3 bucket is.
 //! * `/latest/<path>` is the file at the current version. Each request
 //!   that does not name a tag (below) makes the node check with the
 //!   coordinator first, so a reader never starts on a stale version.

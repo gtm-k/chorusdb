@@ -1,5 +1,6 @@
 //! The client: runs queries on its own compute, fetches chunks from other
-//! clients first and the origin as fallback, and serves what it caches.
+//! clients and from the origin (which first is set by [`SourcePolicy`]),
+//! and serves what it caches.
 //!
 //! ## One query
 //!

@@ -275,8 +275,9 @@ pl.scan_parquet("http://127.0.0.1:7979/latest/sales.parquet").filter(pl.col("day
   ask at `/v/<number>/`, or use `pin()` of the Python helper below.
 - A node knows the current version and each version it read while that
   version was current, since it started. For any other number it answers
-  `404`, "this node does not know that version". Looking up an older
-  version on a node that has not seen it is not built.
+  `404`, "this node does not know that version", and an `s3://` pattern
+  finds no files there. Looking up an older version on a node that has
+  not seen it is not built.
 - `/latest/` and `/v/<number>/` on their own give the list of files, one
   per line with its size. Add folders to narrow it: `/latest/sales/`.
 - Joins, filters, window functions: whatever the engine can do. The engine
@@ -313,7 +314,7 @@ pl.scan_parquet("s3://latest/orders/*/*.parquet", storage_options=node, hive_par
 ```
 
 - There are two buckets: `latest` is the current version, and `v` holds
-  every version under its number (`s3://v/12/...`).
+  each version the node knows under its number (`s3://v/12/...`).
 - Only reading. Nothing is signed or checked on the way in: the address
   is as open to an `s3://` reader as to any other.
 - For a quick look without any tool:

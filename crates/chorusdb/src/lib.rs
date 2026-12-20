@@ -96,3 +96,18 @@ pub fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_address_is_named_with_the_way_to_choose_another() {
+        let first = listen_on("127.0.0.1:0".parse().unwrap(), "--http HOST:PORT").unwrap();
+        let address = first.local_addr().unwrap();
+        let error = listen_on(address, "--http HOST:PORT").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        let said = error.to_string();
+        assert!(said.contains(&address.to_string()) && said.contains("--http HOST:PORT"), "{said}");
+    }
+}

@@ -1281,7 +1281,8 @@ The checks:
   as separate processes (`serve`, several `node`, `publish`). Every byte
   read through every node equals the file; a node is killed mid-run and
   nothing fails; a restarted node finds its blocks on disk; a change is
-  published while nodes run and old versions stay readable; the serving
+  published while nodes run and the nodes that read the old version still
+  answer for it; the serving
   program is stopped and comes back from its folder.
 - `examples/orders22/separate.py`: the same with real DuckDB and the 22 Orders-22
   questions.

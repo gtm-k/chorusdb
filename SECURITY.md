@@ -87,8 +87,10 @@ So a signature is good for one request in one swarm:
   is trusted, or for trying things out.
 - **A listed writer can do anything a writer can do**: replace every
   file, or fill the store. There are no per-file permissions and no
-  limit on size. Old versions stay readable at `/v/<number>/`, so a bad
-  change can be read past, but it is not undone automatically.
+  limit on size. The serving machine keeps every old version, and a node
+  that read one since it started still answers for it at
+  `/v/<number>/`, so a bad change can be read past there, but it is not
+  undone automatically.
 - **The `history` file is the operator's own record** of who asked for
   each version. Readers cannot check it: the signed version record does
   not name the writer.
