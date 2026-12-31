@@ -212,6 +212,9 @@ class Swarm:
         try:
             with urllib.request.urlopen(address, timeout=60) as answer:
                 return answer.read().decode()
+        except urllib.error.HTTPError as why:
+            said = why.read().decode(errors="replace").strip()
+            raise ChorusError(f"the node said no at {address}: {said or why}") from why
         except OSError as why:
             raise ChorusError(f"no answer from the node at {address}: {why}") from why
 
@@ -223,7 +226,7 @@ def _keep(proc, http):
 
 
 def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing=True, sign_in=False,
-         region=None, program=None):
+         region=None, keep_reading=False, program=None):
     """Start a node on this machine that joins the swarm at `address`.
 
     address   HOST:PORT, the `join:` line that `chorusdb serve` prints
@@ -234,6 +237,8 @@ def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing
     sign_in   for a swarm whose files stay in a private bucket: let the node read it with this
               machine's own key (from AWS_ACCESS_KEY_ID and its like, or ~/.aws/credentials)
     region    the region to sign in for, if the address and the swarm do not say it
+    keep_reading  while the main system cannot be reached, go on answering for the latest version with the
+              newest one this node knows (without it, `/latest/` says that the main system is out)
     """
     args = [_program(program), "node", "--join", address, "--key", key, "--http", http]
     if cache:
@@ -247,6 +252,8 @@ def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing
         args += ["--sign-in"]
     if region:
         args += ["--region", region]
+    if keep_reading:
+        args += ["--keep-reading"]
     proc, facts, _ = _start(args)
     return _keep(proc, facts["http"])
 

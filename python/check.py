@@ -58,7 +58,7 @@ def main():
             yours = os.environ.get("HOME")
             os.environ["HOME"] = home     # so that "~" below is the scratch home, not yours
             try:
-                second = chorusdb.join(facts["join"], cache="~/blocks", **join)
+                second = chorusdb.join(facts["join"], cache="~/blocks", keep_reading=True, **join)
             finally:                      # DuckDB looks for its extensions under the real home
                 if yours is None:
                     del os.environ["HOME"]
@@ -146,6 +146,18 @@ def main():
                                env=env, capture_output=True, check=True)
                 check("pinning an empty version", one.pin().version(), 3)
                 check("the empty version has no files", one.files(), [])
+
+                # The main system is gone. A question may be asked at a fixed version, and at the latest one where
+                # the node was told to go on.
+                two.version()
+                served.kill()
+                refused("without the main system, nobody says which version is the latest", one.version, "Version 3 can still be read")
+                check("a node started with keep_reading goes on with the one it knows", two.version(), 3)
+                before = one.pin(2)
+                check("a version by its number is read as before",
+                      con.execute(f"SELECT count(*) FROM '{before.url('five.parquet')}'").fetchall(), [(7,)])
+                check("a file is still handed over", con.execute(
+                    f"SELECT count(*) FROM '{two.handed(one.hand(made, 'c.parquet'))}'").fetchall(), [(100000,)])
         finally:
             served.terminate()
     print("all checks passed" if not bad else f"{len(bad)} checks failed")
