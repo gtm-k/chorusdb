@@ -75,8 +75,9 @@ pub fn send(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str
         req.push_str(&format!("{n}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
-    stream.write_all(body).unwrap();
+    // In one piece. A request that is refused for its headers may be answered,
+    // and the connection closed, before a second piece is sent.
+    stream.write_all(&[req.as_bytes(), body].concat()).unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     let mut input = BufReader::new(stream);
     let mut line = String::new();
