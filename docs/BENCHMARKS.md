@@ -523,6 +523,45 @@ Run it again:
 `python3 examples/handover/check.py --chorusdb target/release/chorusdb --mb 60`.
 The runs are in `results/handover/runs.csv`.
 
+### 3.9 Reading without the main system
+
+Not a race this time, but a question: what do readers notice when the
+machine that runs `chorusdb serve` is gone? One main system and eight
+nodes ("robots") with cache folders, all real programs on one machine
+without a made-up link, eight files of up to 12 MB, and a reader on each
+robot.
+Six robots were started with `--keep-reading`, two without. The highest
+value of three runs, and the lowest where it differs:
+
+| What happens | How long it takes |
+|---|---:|
+| The main system is killed. A robot answers `/latest/` from its own copy (`--keep-reading`) | 0.05 s (0.02 s) |
+| The same without `--keep-reading`: `/latest/` says that the main system is out, and which version can be read | 3.0 s |
+| Every robot reads all eight files, from whichever robot has them: the slowest answer | 0.1 s |
+| All eight robots are stopped and started again without the main system | 0.2 s |
+| A file made now is handed over and read by the other robots: the slowest answer | under 0.05 s |
+| A file nobody has: the reader is told so | under 0.05 s |
+| The robots are split into two groups by links that go dead without a word. What only the other group has: the reader is told so | 3.0 s |
+| The groups can reach each other again: all have read what the other group made | 0.4 s (0.2 s) |
+| The main system is back with a new version: every robot answers with that one, confirmed | 1.8 s (1.7 s) |
+
+- **The three seconds are chosen, not measured.** So long is a main system
+  given that is only being started again, and so long is a robot waited
+  for that says nothing. After the first question it is not waited for
+  again.
+- **Before these measurements comes a storm** of 20 seconds, in which
+  robots and the main system were killed (63 and 15 times in the three
+  runs), programs were frozen (31 times) and links went dead (88 times)
+  while everybody read. Of 11,788 right answers, 4,125 were given without
+  the main system. No answer was wrong.
+- **Between machines it takes longer.** Here a message needs no time at
+  all. Real radio links also get slow before they break. That was not
+  measured.
+
+Run it again (as root, for the links):
+`python3 examples/alone/chaos.py --chorusdb target/release/chorusdb`.
+The runs are in `results/alone/runs.csv`.
+
 ---
 
 ## 4. What these runs do not show

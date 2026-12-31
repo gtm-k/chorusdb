@@ -47,6 +47,7 @@ use real DuckDB and Polars are Python scripts, each with its own README:
 | `examples/patterns` | file lists and `s3://` patterns from DuckDB and Polars |
 | `examples/private` | files left in a private bucket, behind a small bucket that checks every signature |
 | `examples/handover` | a new file passed to neighbours while the main system is far away, how long that takes, and what is left when nodes go away |
+| `examples/alone` | real programs killed, frozen and cut off from each other, the main system among them, while everybody reads. Run it with `sudo` to include the links that go dead |
 | `python` | the Python helper: join, ask with DuckDB and Polars, pin a version |
 | `benchmarks` | the standard workloads with 1 to 20 clients (`docs/BENCHMARKS.md`) |
 
