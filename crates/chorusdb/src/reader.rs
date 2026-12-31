@@ -53,6 +53,15 @@ pub enum ReadError {
         /// Since when, in seconds.
         since: u64,
     },
+    /// The main system answers, but does not know the version this node goes
+    /// by: it was put back to an older state. Which version is the newest is
+    /// then for its operator to say.
+    MainBehind {
+        /// The newest version the node can still read, if it knows one.
+        known: Option<u64>,
+        /// The version the main system names as the newest.
+        names: u64,
+    },
     /// A catalog or file list did not decode, or a block did not fit its
     /// file list. The data published under this version is not usable.
     Damaged(String),
@@ -79,6 +88,18 @@ impl fmt::Display for ReadError {
                     None => write!(f, "the newest, and it holds none from before"),
                 }
             }
+            ReadError::MainBehind { known, names } => {
+                write!(
+                    f,
+                    "the main system says that version {names} is the newest, but this node goes by a later one, or \
+                     by another with that number, which the main system does not know any more. Its folder seems to \
+                     have been put back to an older state, so this node cannot say which version is the newest."
+                )?;
+                if let Some(n) = known {
+                    write!(f, " Version {n} can still be read, under /v/{n}/ in place of /latest/.")?;
+                }
+                write!(f, " Start this node again to go by what the main system says.")
+            }
             ReadError::Damaged(why) => write!(f, "damaged: {why}"),
             ReadError::OutOfRange => write!(f, "range is outside the file"),
             ReadError::Io(e) => write!(f, "write failed: {e}"),
@@ -102,7 +123,8 @@ pub struct Current {
     /// The version and its catalog's name.
     pub head: Head,
     /// The main system said just now that this is the newest. If not, it
-    /// cannot be reached and there may be a newer one.
+    /// cannot be reached, or does not know of this one, and there may be a
+    /// newer one.
     pub confirmed: bool,
 }
 
@@ -178,8 +200,8 @@ impl Reader {
         rx.recv_timeout(within).map_err(|_| ReadError::NodeGone)
     }
 
-    /// The newest version the node knows, and whether the main system can
-    /// be reached. If it can, it is asked first.
+    /// The newest version the node knows, and whether the main system has
+    /// confirmed it. If that can be reached, it is asked first.
     fn newest(&self) -> Result<Newest, ReadError> {
         let newest = self.ask(|reply| Local::Head { fresh: true, reply })?;
         if let Some(head) = newest.head {
@@ -193,34 +215,40 @@ impl Reader {
     /// Ensures: while the main system cannot be reached, the answer comes
     /// within [`WAIT_FOR_MAIN`] of its going. It is then
     /// [`ReadError::MainOut`], or, for a reader that keeps reading, the
-    /// newest version the node knows, at once and marked as not confirmed.
-    /// Such a reader never answers with an older version than it did before.
+    /// newest version whose list of files the node holds, at once and marked
+    /// as not confirmed. The same goes for a main system that answers but
+    /// does not know the version this node goes by
+    /// ([`ReadError::MainBehind`]). A reader that keeps reading never answers
+    /// with an older version than it did before.
     pub fn current(&self) -> Result<Current, ReadError> {
         let asked = Instant::now();
         loop {
-            match self.newest()? {
-                Newest { head: None, out: None, .. } => return Err(ReadError::NoVersion),
-                Newest { head: Some(head), out: None, .. } => {
-                    // Named only when its list of files is at hand: should
-                    // the main system go now, this version can still be read.
-                    if self.keep_reading {
-                        match self.catalog(head.manifest) {
-                            Err(ReadError::CutOff(_)) => continue,
-                            other => other?,
-                        };
-                    }
-                    return Ok(Current { head, confirmed: true });
+            let newest = self.newest()?;
+            if let Some((head, confirmed)) = newest.to_name(self.keep_reading) {
+                // Named only when its list of files is at hand: should
+                // the main system go now, this version can still be read.
+                if confirmed && self.keep_reading {
+                    match self.catalog(head.manifest) {
+                        Err(ReadError::CutOff(_)) => continue,
+                        other => other?,
+                    };
                 }
-                Newest { head: Some(head), out: Some(_), .. } if self.keep_reading => {
-                    return Ok(Current { head, confirmed: false });
-                }
-                Newest { head, held, out: Some(Out { since, settled }) } => {
+                return Ok(Current { head, confirmed });
+            }
+            let known = newest.head.filter(|_| newest.held).map(|head| head.version);
+            match newest {
+                Newest { out: Some(Out { since, settled }), .. } => {
+                    // It may be back in a moment, or a neighbour may have the
+                    // list of files of a version this node knows of.
                     if settled || asked.elapsed() >= WAIT_FOR_MAIN {
-                        let known = head.filter(|_| held).map(|h| h.version);
                         return Err(ReadError::MainOut { known, since: since / 1_000_000 });
                     }
                     thread::sleep(LOOK_AGAIN);
                 }
+                Newest { head: Some(_), other: Some(names), .. } => {
+                    return Err(ReadError::MainBehind { known, names });
+                }
+                _ => return Err(ReadError::NoVersion),
             }
         }
     }

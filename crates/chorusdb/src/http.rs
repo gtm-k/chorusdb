@@ -416,16 +416,18 @@ impl Reply<'_> {
 fn status_of(e: &ReadError) -> &'static str {
     match e {
         ReadError::NodeGone => "504 Gateway Timeout",
-        ReadError::NoVersion | ReadError::Unavailable(_) | ReadError::CutOff(_) | ReadError::MainOut { .. } => {
-            "503 Service Unavailable"
-        }
+        ReadError::NoVersion
+        | ReadError::Unavailable(_)
+        | ReadError::CutOff(_)
+        | ReadError::MainOut { .. }
+        | ReadError::MainBehind { .. } => "503 Service Unavailable",
         ReadError::Damaged(_) | ReadError::Io(_) => "500 Internal Server Error",
         ReadError::OutOfRange => "416 Range Not Satisfiable",
     }
 }
 
 /// The header line that goes with an answer from the newest version. It says
-/// so if the main system could not be asked whether there is a newer one.
+/// so if the main system has not confirmed that this is the newest one.
 fn said_of(current: &Current) -> String {
     match current.confirmed {
         true => String::new(),

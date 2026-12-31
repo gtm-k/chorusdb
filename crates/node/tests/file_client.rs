@@ -130,7 +130,7 @@ fn head(version: u64) -> Message {
 /// The version in an answer that says that the coordinator confirmed it.
 fn version(answer: &Receiver<Newest>) -> Option<u64> {
     let newest = answer.try_recv().expect("an answer");
-    assert_eq!(newest.out, None);
+    assert_eq!((newest.out, newest.other), (None, None));
     newest.head.map(|head| head.version)
 }
 
@@ -264,10 +264,104 @@ fn a_client_that_runs_does_not_go_back_with_the_coordinator() {
     // The coordinator is started again from an older copy of its folder.
     let answer = net.fresh(&mut client);
     client.on_message(COORDINATOR, head(3), &mut net);
-    assert_eq!(version(&answer), Some(5));
+    // It has not said that 5 is the newest, so nobody is told that it has.
+    let told = answer.try_recv().unwrap();
+    assert_eq!((told.head, told.held, told.out, told.other), (Some(signed(5).claimed()), true, None, Some(3)));
+    assert_eq!(told.to_name(false), None);
+    assert_eq!(told.to_name(true), Some((signed(5).claimed(), false)));
     client.on_unreachable(COORDINATOR, &mut net);
     client.on_message(7, head(3), &mut net);
     assert_eq!(net.fresh(&mut client).try_recv().unwrap().head.unwrap().version, 5);
+}
+
+#[test]
+fn another_version_with_the_same_number_does_not_confirm_the_one_held() {
+    let (mut client, mut net) = start(Memory::new(), 100);
+    client.on_message(COORDINATOR, Message::Welcome { head: signed(5), peers: vec![] }, &mut net);
+    // Put back to version 4, it has made a version 5 of its own.
+    let answer = net.fresh(&mut client);
+    let another = Signer::from_seed([1; 32]).sign(Head { version: 5, manifest: Hash::of(b"another") });
+    client.on_message(COORDINATOR, Message::HeadIs { head: another }, &mut net);
+    let told = answer.try_recv().unwrap();
+    assert_eq!((told.head, told.other), (Some(signed(5).claimed()), Some(5)));
+    assert_eq!(told.to_name(false), None);
+    // It goes on from there, and this client goes along.
+    let answer = net.fresh(&mut client);
+    client.on_message(COORDINATOR, head(6), &mut net);
+    assert_eq!(version(&answer), Some(6));
+}
+
+#[test]
+fn a_client_does_not_go_back_even_if_it_has_to_let_go_of_what_it_held() {
+    let (mut client, mut net) = start(Memory::new(), 1000);
+    for version in [1, 2, 3] {
+        keep(&mut client, &mut net, &catalog(version));
+    }
+    client.on_message(COORDINATOR, Message::Welcome { head: signed(2), peers: vec![] }, &mut net);
+    let answer = net.fresh(&mut client);
+    client.on_message(COORDINATOR, head(2), &mut net);
+    assert_eq!(version(&answer), Some(2));
+    // A version 3 that only a neighbour speaks of. The coordinator was put
+    // back, and has made another one with that number.
+    client.on_message(7, Message::HeadAnnounce { head: signed(3) }, &mut net);
+    let answer = net.fresh(&mut client);
+    let another = Signer::from_seed([1; 32]).sign(Head { version: 3, manifest: Hash::of(b"another") });
+    client.on_message(COORDINATOR, Message::HeadIs { head: another }, &mut net);
+    assert_eq!(answer.try_recv().unwrap().to_name(false), Some((another.claimed(), true)));
+    // It goes out before its catalog has come, and a neighbour is behind.
+    client.on_unreachable(COORDINATOR, &mut net);
+    client.on_message(7, head(1), &mut net);
+    client.on_message(7, Message::HeadAnnounce { head: signed(3) }, &mut net);
+    assert_eq!(net.fresh(&mut client).try_recv().unwrap().to_name(true), None);
+}
+
+#[test]
+fn a_catalog_on_disk_is_not_the_newest_if_the_coordinator_has_another_one_with_that_number() {
+    // The coordinator is slow to answer a client that has just been started.
+    let mut client = again(5, &[5]);
+    let mut net = Link::default();
+    client.on_start(&mut net);
+    net.fire(&mut client);
+    net.until(SILENCE + 1, &mut client);
+    let another = Signer::from_seed([1; 32]).sign(Head { version: 5, manifest: Hash::of(b"another") });
+    client.on_message(COORDINATOR, Message::Welcome { head: another, peers: vec![] }, &mut net);
+    // Whoever is told of a version from here on, it is not the one on disk.
+    client.on_unreachable(COORDINATOR, &mut net);
+    let told = net.fresh(&mut client).try_recv().unwrap();
+    assert_eq!((told.head, told.held), (Some(another.claimed()), false));
+}
+
+#[test]
+fn what_neighbours_say_of_a_newer_version_counts_less_than_the_coordinator() {
+    let (mut client, mut net) = start(Memory::new(), 100);
+    client.on_message(COORDINATOR, Message::Welcome { head: signed(1), peers: vec![] }, &mut net);
+    // A neighbour still speaks of a version the coordinator has forgotten.
+    client.on_message(7, Message::HeadAnnounce { head: signed(5) }, &mut net);
+    for _ in 0..2 {
+        let answer = net.fresh(&mut client);
+        client.on_message(COORDINATOR, head(1), &mut net);
+        assert_eq!(version(&answer), Some(1));
+        client.on_message(7, Message::HeadAnnounce { head: signed(5) }, &mut net);
+    }
+}
+
+#[test]
+fn a_version_is_not_named_before_its_catalog_is_held() {
+    let (mut client, mut net) = start(Memory::new(), 1000);
+    client.on_message(COORDINATOR, Message::Welcome { head: signed(5), peers: vec![] }, &mut net);
+    // The coordinator goes out before the catalog of version 5 has come.
+    client.on_unreachable(COORDINATOR, &mut net);
+    client.on_unreachable(ORIGIN, &mut net);
+    let told = net.fresh(&mut client).try_recv().unwrap();
+    assert_eq!((told.held, told.to_name(true)), (false, None));
+    // A neighbour has version 4, and that is the first one to be named.
+    client.on_message(7, head(4), &mut net);
+    assert_eq!(net.fresh(&mut client).try_recv().unwrap().to_name(true), None);
+    client.on_message(7, has(catalog(4).name(), &[7]), &mut net);
+    client.on_message(7, Message::Blob { name: catalog(4).name(), bytes: catalog(4).share() }, &mut net);
+    let told = net.fresh(&mut client).try_recv().unwrap();
+    assert_eq!(told.to_name(true), Some((signed(4).claimed(), false)));
+    assert_eq!(told.to_name(false), None);
 }
 
 #[test]

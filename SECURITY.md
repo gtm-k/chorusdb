@@ -42,7 +42,9 @@ swarm key ─▶ signature on the current version ─▶ name of the list of fil
   published while it runs.
 - An answer from `/latest/` is from the newest version there was when the
   question was asked. Only the serving program can vouch for that. While it
-  cannot be reached, a node answers `/latest/` with an error.
+  cannot be reached, a node answers `/latest/` with an error. It does the
+  same if the serving program names an older version than the node goes by,
+  which happens when its folder was put back to an older state.
 - **The exception is `--keep-reading`.** Such a node then answers with the
   newest version it knows, and adds the header `Chorusdb-Unconfirmed`. The
   data is still signed and checked, and the node never goes back to an

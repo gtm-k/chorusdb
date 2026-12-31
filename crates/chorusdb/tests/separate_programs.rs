@@ -1684,6 +1684,106 @@ fn a_main_system_that_comes_back_elsewhere_or_without_its_list_of_nodes_is_found
     assert_serves(node.http(), "/latest/", &files);
 }
 
+/// Put the files of the folder `from` into the folder `to`, and nothing else.
+fn copy_over(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().map(|entry| entry.unwrap()) {
+        let there = to.join(entry.file_name());
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_over(&entry.path(), &there),
+            false => fs::copy(entry.path(), there).map(|_| ()).unwrap(),
+        }
+    }
+}
+
+#[test]
+fn a_main_system_put_back_to_an_older_state_does_not_confirm_a_newer_version() {
+    let (old, new) = (content(100, 900), content(101, 950));
+    let data = Folder::new("sp-older-data", &[("a.csv", old.clone())]);
+    let [store, backup] = ["sp-older-store", "sp-older-backup"].map(|name| Folder::new(name, &[]));
+    let listen = format!("127.0.0.1:{}", two_free_ports());
+    serve(Some(&data.0), &store.0, &listen).kill();
+    copy_over(&store.0, &backup.0);
+    fs::write(data.0.join("a.csv"), &new).unwrap();
+    let serving = serve(Some(&data.0), &store.0, &listen);
+    assert_eq!(serving.fact("version"), "2");
+
+    let caches: Vec<Folder> = (0..3).map(|i| Folder::new(&format!("sp-older-cache-{i}"), &[])).collect();
+    let (join, key) = (serving.fact("join").to_string(), serving.fact("key").to_string());
+    let start = |i: usize, more: &[&str]| {
+        let args = ["node", "--join", &join, "--key", &key, "--http", "127.0.0.1:0", "--cache", path(&caches[i].0)];
+        Program::start(&[&args[..], more].concat())
+    };
+    let [runs_on, plain, keeps] = [start(0, &[]), start(1, &[]), start(2, &["--keep-reading"])];
+    for (i, node) in [&runs_on, &plain, &keeps].into_iter().enumerate() {
+        assert_serves(node.http(), "/latest/", &[("a.csv", new.clone())]);
+        let swarm = caches[i].0.join("swarm");
+        wait_for("it to be written down", || {
+            fs::read_to_string(&swarm).is_ok_and(|s| s.matches("\nnode ").count() == 4)
+        });
+    }
+
+    // Its folder is lost and an older one put in its place. One of the nodes
+    // has been started again meanwhile.
+    serving.kill();
+    plain.kill();
+    let plain = start(1, &[]);
+    assert_eq!(timed(&plain, "/latest/a.csv").0.status, 503);
+    copy_over(&backup.0, &store.0);
+    let serving = serve(None, &store.0, &listen);
+    assert_eq!(serving.fact("version"), "1");
+    for node in [&runs_on, &plain, &keeps] {
+        wait_for("the main system to be found again", || {
+            String::from_utf8(http(node.http(), "GET", "/", &[]).body).unwrap().contains("main system: in reach")
+        });
+    }
+
+    // It cannot say of a version it does not know that this is the newest.
+    let check = |node: &Program| {
+        let (answer, _) = timed(node, "/latest/a.csv");
+        assert_eq!((answer.status, unconfirmed(&answer)), (503, None), "{}", words(&answer));
+        assert!(words(&answer).contains("Version 2 can still be read, under /v/2/"), "{}", words(&answer));
+        assert_eq!(timed(node, "/version").0.status, 503);
+        assert_serves(node.http(), "/v/2/", &[("a.csv", new.clone())]);
+    };
+    let check_kept = || {
+        let (answer, _) = timed(&keeps, "/latest/a.csv");
+        assert_eq!((answer.status, unconfirmed(&answer)), (200, Some("2")), "{}", words(&answer));
+        assert!(answer.body == new);
+    };
+    check(&runs_on);
+    check(&plain);
+    check_kept();
+
+    // Started again it goes by what the main system says, and stays with it,
+    // although the others still speak of the version that is no more.
+    plain.kill();
+    let plain = start(1, &[]);
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        let (answer, _) = timed(&plain, "/latest/a.csv");
+        assert_eq!((answer.status, unconfirmed(&answer)), (200, None), "{}", words(&answer));
+        assert!(answer.body == old);
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // There is another version 2 now, and then one that all agree on.
+    let out = Folder::new("sp-older-out", &[("b.csv", content(102, 500)), ("c.csv", content(103, 600))]);
+    let (ok, said) = chorusdb(&serving, &["add", path(&out.0.join("b.csv"))]);
+    assert!(ok && said.contains("published version 2"), "{said}");
+    assert_serves(plain.http(), "/latest/", &[("a.csv", old.clone()), ("b.csv", content(102, 500))]);
+    assert_eq!(timed(&runs_on, "/latest/a.csv").0.status, 503);
+    check_kept();
+    let (ok, said) = chorusdb(&serving, &["add", path(&out.0.join("c.csv"))]);
+    assert!(ok && said.contains("published version 3"), "{said}");
+    for node in [&runs_on, &plain, &keeps] {
+        let (answer, _) = timed(node, "/latest/a.csv");
+        assert_eq!((answer.status, unconfirmed(&answer)), (200, None), "{}", words(&answer));
+        assert!(answer.body == old);
+    }
+}
+
 /// A swarm whose files stay in a bucket: the bucket, its serving side and
 /// two nodes with a cache. `big.bin` is indexed.
 fn beside_a_bucket(name: &str, big: &[u8], more: &[&str]) -> (Web, [Folder; 3], Program, [Program; 2]) {

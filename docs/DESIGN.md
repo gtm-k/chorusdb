@@ -1364,6 +1364,24 @@ Why: C16. This is for `chorusdb` (`ClientConfig::deadlines` without
   see `crates/chorusdb/src/kept.rs`). A head is written before the client
   answers anyone with it.
 
+**What counts as confirmed.** Only the very head the coordinator has named
+in answer to a question asked for that reader. What the client does with
+a head that is older than one it knows, or another one with the same
+number, depends on where it has its own from:
+
+- It *goes by* a head if the coordinator has named it, if it was started
+  with it while the coordinator was out, or if it has told a reader of it.
+  It does not go back from that one. The coordinator must have forgotten
+  it: its folder was put back to an older state. The client then confirms
+  nothing. A reader gets an error that names both versions, or, with
+  `--keep-reading`, the version the client goes by, not confirmed.
+- A head it has only heard of from neighbours, or found in its cache folder,
+  counts less than the coordinator's word. It is dropped, and not taken
+  from a neighbour again.
+
+A restart settles it: a client that finds the coordinator there goes by the
+first head that one names, whatever is in its cache folder.
+
 **Noticing.** If a connection is refused or closed, at once. If nothing is
 answered, 3 seconds after the oldest unanswered question, unless anything
 else was heard from the coordinator since. A slow origin is given its time:
@@ -1383,8 +1401,10 @@ with a single byte for 30 seconds counts as lost and is sent again.
   seen and asks for the neighbour's. Each moves up to the newer one if the
   signature holds, and tells the other if its own is newer. A client
   answers readers with the newest head **whose catalog it holds**: a head
-  alone is of no use to them. It never answers with an older one than
-  before, not even after a restart (`Client::knowing`).
+  alone is of no use to them. If it holds none yet (it has only just
+  joined), it names no version until a neighbour has given it one: 503,
+  after 3 seconds. It never answers with an older one than before, not
+  even after a restart (`Client::knowing`).
 - *Who has it.* `WhoHas` goes to all neighbours at once. The first to say
   yes is asked for the blob, and later ones count as further sources. An
   answer counts only for the neighbour that gave it. One that has not

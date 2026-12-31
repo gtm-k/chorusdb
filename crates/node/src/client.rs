@@ -207,6 +207,23 @@ pub struct Newest {
     /// The coordinator cannot be reached, so nobody has confirmed that
     /// `head` is the newest there is.
     pub out: Option<Out>,
+    /// The coordinator has been asked, and says that another head is the
+    /// newest: one of this version. It is no newer than `head`, so the
+    /// coordinator has forgotten that one (its folder was put back to an
+    /// older state), and has not confirmed it either.
+    pub other: Option<u64>,
+}
+
+impl Newest {
+    /// The head to name to a reader who asks for the newest version, and
+    /// whether the coordinator has confirmed that it is. One that is not
+    /// confirmed is for those who want to `keep_reading`, and only if its
+    /// catalog is held: a version that cannot be read is no answer, and the
+    /// one that can may be older.
+    pub fn to_name(&self, keep_reading: bool) -> Option<(Head, bool)> {
+        let confirmed = self.out.is_none() && self.other.is_none();
+        self.head.filter(|_| confirmed || (keep_reading && self.held)).map(|head| (head, confirmed))
+    }
 }
 
 /// The coordinator cannot be reached.
@@ -233,7 +250,8 @@ pub enum Local {
     },
     /// The newest head this client has adopted. With `fresh`, the
     /// coordinator is asked first: the pull check. If that cannot be
-    /// reached, the answer comes at once and says so.
+    /// reached, the answer comes at once and says so. If neither `out` nor
+    /// `other` is set, the head is the one the coordinator has just named.
     Head {
         /// Ask the coordinator before answering.
         fresh: bool,
@@ -584,6 +602,12 @@ enum WantState {
     Asked(NodeId),
 }
 
+/// The coordinator names the head `named` as the newest. Does that mean that
+/// it does not know of the head `own`, which it has signed, any more?
+fn forgotten(own: &Head, named: Head) -> bool {
+    named.version <= own.version && named != *own
+}
+
 /// A blob this client is trying to obtain.
 struct Want {
     kind: Kind,
@@ -705,6 +729,9 @@ struct HeadPull {
     readers: usize,
     operation: bool,
     sent: Micros,
+    /// The newest head this client knew of when it asked. The coordinator
+    /// has signed that, so it knows of it too, unless it has gone back.
+    knew: Option<Head>,
     /// Asked because the origin has not been heard from since then.
     origin_quiet_since: Option<Micros>,
 }
@@ -807,6 +834,18 @@ pub struct Client {
     /// The head it went by when an earlier run ended, as long as it does not
     /// hold the catalog of that one or a newer one. It goes by no older one.
     floor: Option<SignedHead>,
+    /// The newest head this client has from the coordinator itself, was
+    /// started with while that was out, or has named to a reader. It never
+    /// goes back behind that one. A newer head it has only heard of from
+    /// other clients, or found in its cache folder.
+    goes_by: Option<Head>,
+    /// The newest head it has named to a reader. While the coordinator is out
+    /// it can name one that is older than `goes_by`, if it does not hold the
+    /// catalog of that, but none that is older than this.
+    told: Option<Head>,
+    /// Heads of those other clients that the coordinator, asked later, did
+    /// not know of (the last few).
+    disowned: VecDeque<Head>,
     /// When something was last heard from the coordinator and the origin.
     coordinator_heard: Micros,
     /// When the coordinator last said which head is the newest.
@@ -921,6 +960,9 @@ impl Client {
             starts_cut_off: false,
             kept: Vec::new(),
             floor: None,
+            goes_by: None,
+            told: None,
+            disowned: VecDeque::new(),
             coordinator_heard: 0,
             head_heard: 0,
             origin_heard: 0,
@@ -984,9 +1026,9 @@ impl Client {
     /// heads of an earlier run ([`Client::knowing`]) and with these
     /// `neighbours`.
     pub fn carrying_on(mut self, neighbours: Vec<NodeId>) -> Client {
+        self.starts_cut_off = true;
         self.adopt_kept(0);
         self.neighbours.extend(neighbours);
-        self.starts_cut_off = true;
         self
     }
 
@@ -997,6 +1039,11 @@ impl Client {
             if let Adopt::Newer(head) = adopt(self.head.as_ref(), signed, &self.cfg.coordinator_key) {
                 self.head = Some(head);
                 self.signed_head = Some(*signed);
+                // (Whoever starts it while the coordinator is there wants it
+                // to go by that, even if it takes a while to answer.)
+                if self.starts_cut_off {
+                    self.go_by(head);
+                }
                 self.report.lock().unwrap().heads.push(HeadEvent { at: now, version: head.version, via: Via::Saved });
             }
             self.note_head(signed.claimed(), *signed);
@@ -1023,7 +1070,8 @@ impl Client {
         let operation = self.op.as_ref().is_some_and(|op| op.phase == Phase::Head);
         let check = std::mem::take(&mut self.check_due);
         if readers > 0 || operation || check {
-            self.head_pull = Some(HeadPull { readers, operation, sent: net.now(), origin_quiet_since: None });
+            let knew = self.head;
+            self.head_pull = Some(HeadPull { readers, operation, sent: net.now(), knew, origin_quiet_since: None });
             if self.cfg.deadlines && (readers > 0 || check) && !self.head_timer {
                 self.head_timer = true;
                 net.set_timer(HEAD_PATIENCE, token(TOKEN_HEAD, 0));
@@ -1048,16 +1096,62 @@ impl Client {
             Some(_) => ready.or(self.head),
         };
         let out = |cut: CutOff| Out { since: now.saturating_sub(cut.since), settled: now >= cut.settled_at };
-        Newest { head, held: head.is_some() && head == ready, out: self.cut_off.map(out) }
+        Newest { head, held: head.is_some() && head == ready, out: self.cut_off.map(out), other: None }
     }
 
-    fn pulled_head(&mut self, head: SignedHead, net: &mut dyn Net) {
-        let Some(pull) = self.head_pull.take() else { return };
-        self.observe_head(head, None, Via::Pull, net);
-        let newest = self.newest(net.now());
-        for reply in self.head_waiters.drain(..pull.readers) {
-            reply(newest);
+    /// From now on this client goes back behind `head` no more.
+    fn go_by(&mut self, head: Head) {
+        if self.goes_by.is_none_or(|last| last.version < head.version) {
+            self.goes_by = Some(head);
         }
+    }
+
+    /// Answer the first `n` of those who asked for the newest head.
+    fn tell_readers(&mut self, n: usize, newest: Newest) {
+        for reply in self.head_waiters.drain(..n).collect::<Vec<_>>() {
+            self.tell(reply, newest);
+        }
+    }
+
+    fn tell(&mut self, reply: Reply<Newest>, newest: Newest) {
+        if let Some((head, _)) = newest.to_name(true) {
+            self.go_by(head);
+            if self.told.is_none_or(|last| last.version < head.version) {
+                self.told = Some(head);
+            }
+        }
+        reply(newest);
+    }
+
+    /// The coordinator has answered the question for the newest head.
+    ///
+    /// Ensures: readers are told that a head is confirmed only if it is the
+    /// very one the coordinator named, and this client knew of no newer one
+    /// when it asked. (One that came in from another client meanwhile may be
+    /// newer still. The next question will show.)
+    fn pulled_head(&mut self, signed: SignedHead, net: &mut dyn Net) {
+        let Some(pull) = self.head_pull.take() else { return };
+        let named = signed.verify(&self.cfg.coordinator_key).ok();
+        let mut confirmed = named.is_some_and(|named| !pull.knew.is_some_and(|knew| forgotten(&knew, named)));
+        if let Some(named) =
+            named.filter(|named| !confirmed && !self.goes_by.is_some_and(|own| forgotten(&own, *named)))
+        {
+            // Other clients have spoken of a newer one, and that is all: the
+            // coordinator's word counts for more.
+            self.disown_newer_than(named);
+            confirmed = true;
+        }
+        self.observe_head(signed, None, Via::Pull, net);
+        let ready = self.ready.as_ref().map(|r| r.head);
+        let newest = match named.filter(|_| confirmed) {
+            Some(named) => Newest { head: Some(named), held: ready == Some(named), out: None, other: None },
+            None => {
+                let head = ready.or(self.head);
+                let held = head.is_some() && head == ready;
+                Newest { head, held, out: None, other: Some(signed.claimed().version) }
+            }
+        };
+        self.tell_readers(pull.readers, newest);
         if pull.operation {
             self.op_on_head(net);
         }
@@ -1074,28 +1168,64 @@ impl Client {
             net.set_timer(HEAD_PATIENCE - elapsed, token(TOKEN_HEAD, 0));
             return;
         }
-        for reply in self.head_waiters.drain(..pull.readers) {
-            reply(Newest { head: None, held: false, out: None });
-        }
+        let readers = pull.readers;
+        self.tell_readers(readers, Newest { head: None, held: false, out: None, other: None });
         self.head_pull = None;
         self.head_epoch += 1;
         self.pull_head(net);
     }
 
+    /// Forget every head that is not `named` or older.
+    fn disown_newer_than(&mut self, named: Head) {
+        self.disown(|head| forgotten(head, named));
+    }
+
+    /// Forget the heads of which `goes` is true, and do not take them from
+    /// other clients again.
+    fn disown(&mut self, goes: impl Fn(&Head) -> bool) {
+        let stays = |head: &Head| !goes(head);
+        let ready = self.ready.as_ref().map(|ready| ready.head);
+        let known = self.head.into_iter().chain(ready).chain(self.newer.iter().map(|(head, _)| *head));
+        let gone: Vec<Head> = known.filter(|head| !stays(head)).collect();
+        for head in gone {
+            if !self.disowned.contains(&head) {
+                self.disowned.push_back(head);
+            }
+        }
+        while self.disowned.len() > MOST_NEWER {
+            self.disowned.pop_front();
+        }
+        self.newer.retain(|(head, _)| stays(head));
+        self.floor = self.floor.filter(|floor| stays(&floor.claimed()));
+        if self.head.is_some_and(|head| !stays(&head)) {
+            (self.head, self.signed_head) = (None, None);
+        }
+        if ready.is_some_and(|head| !stays(&head)) {
+            if let Some(last) = self.ready.take().filter(|last| last.pinned) {
+                self.cache.unpin(&last.head.manifest);
+            }
+        }
+    }
+
     /// Consider a signed head from anywhere. Returns true if it was adopted.
     fn observe_head(&mut self, signed: SignedHead, from: Option<NodeId>, via: Via, net: &mut dyn Net) -> bool {
+        if via == Via::Gossip && self.disowned.contains(&signed.claimed()) {
+            return false;
+        }
         if matches!(via, Via::Join | Via::Pull) {
             self.head_heard = net.now();
-            let goes_by = self.ready.as_ref().map(|ready| ready.signed).or(self.floor);
-            let gone_back = goes_by.is_some_and(|kept| kept.claimed().version > signed.claimed().version);
-            if self.head.is_none() && gone_back && signed.verify(&self.cfg.coordinator_key).is_ok() {
-                // The coordinator has the last word, even if it has gone back
-                // since the earlier run.
-                self.newer.clear();
-                self.floor = None;
-                if let Some(last) = self.ready.take().filter(|last| last.pinned) {
-                    self.cache.unpin(&last.head.manifest);
+            if let Ok(head) = signed.verify(&self.cfg.coordinator_key) {
+                match self.goes_by {
+                    // The coordinator has the last word, even if it has gone
+                    // back since the earlier run.
+                    None => self.disown_newer_than(head),
+                    Some(own) if forgotten(&own, head) => {}
+                    // (A newer one may have been made since it said this.
+                    // Another one with the same number was not.)
+                    Some(_) => self.disown(|other| other.version == head.version && *other != head),
                 }
+                self.go_by(head);
+                self.disowned.retain(|other| *other != head);
             }
         }
         match adopt(self.head.as_ref(), &signed, &self.cfg.coordinator_key) {
@@ -2698,10 +2828,7 @@ impl Client {
         self.untold.clear();
         self.in_touch.clear();
         self.show_in_touch();
-        let newest = self.newest(now);
-        for reply in std::mem::take(&mut self.head_waiters) {
-            reply(newest);
-        }
+        self.tell_readers(self.head_waiters.len(), self.newest(now));
         // Who has what, the neighbours have to say now. Those the coordinator
         // named may be out of reach as well.
         let names = self.wants.iter_mut().filter(|(_, w)| !w.asking_around && w.state != WantState::NeedLookup);
@@ -2918,6 +3045,7 @@ impl Client {
         // catalog can be had, if that of the newest cannot.
         let of_use = |ready: &Ready| ready.head.version < theirs;
         if self.cut_off.is_some()
+            && !self.disowned.contains(&signed.claimed())
             && self.ready.as_ref().is_none_or(of_use)
             && self.newer.iter().all(|(head, _)| head.version != theirs)
         {
@@ -3136,6 +3264,7 @@ impl Client {
         let version = head.version;
         if self.ready.as_ref().is_some_and(|ready| version <= ready.head.version)
             || self.floor.is_some_and(|floor| version < floor.claimed().version)
+            || self.told.is_some_and(|told| forgotten(&told, head))
             || self.newer.iter().any(|(head, _)| head.version == version)
         {
             return;
@@ -3433,7 +3562,9 @@ impl Node for Client {
         let Ok(request) = request.downcast::<Local>() else { return };
         match *request {
             Local::Need { blobs, reply } => self.local_need(blobs, reply, net),
-            Local::Head { fresh, reply } if !fresh || self.cut_off.is_some() => reply(self.newest(net.now())),
+            Local::Head { fresh, reply } if !fresh || self.cut_off.is_some() => {
+                self.tell(reply, self.newest(net.now()));
+            }
             Local::Head { reply, .. } => {
                 self.head_waiters.push_back(reply);
                 self.pull_head(net);

@@ -184,9 +184,13 @@ What you should know:
   it can take ten seconds, and joining for the first time twenty.
 - **If the main system comes back at another address**, start the nodes
   again with the new `--join`. They keep their cache folders.
-- **If its folder was put back to an older state** (a backup), nodes
-  started after that go by what it says. Start those again that joined
-  after the backup was made: their numbers may be given out twice.
+- **If its folder was put back to an older state** (a backup), a running
+  node may know a later version than the main system does. It then does
+  not say which one is the newest: `/latest/` answers `503` and names both
+  versions, or, with `--keep-reading`, answers from the later one, marked
+  as unconfirmed. Start the nodes again: from then on they go by what the
+  main system says. Those that joined after the backup was made have to be
+  started again in any case, because their numbers may be given out twice.
 - **New versions need the main system.** `publish`, `add`, `replace`, `rm`
   and `index` end with an error meanwhile and change nothing.
 

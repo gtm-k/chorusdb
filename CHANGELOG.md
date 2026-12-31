@@ -41,14 +41,19 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
 - **`--keep-reading`** for `chorusdb node` (`keep_reading=True` from
   Python). Without the main system nobody can say whether there is a newer
   version. A node started with this switch then answers `/latest/` with
-  the newest version it knows, and marks the answer with the header
-  `Chorusdb-Unconfirmed`. Without it, see "Changed".
+  the newest version it knows and can read, and marks the answer with the
+  header `Chorusdb-Unconfirmed`. Without it, see "Changed".
 
 ### Changed
 
 - While the main system cannot be reached, `/latest/` answers after at
   most three seconds with an error that names the version that can still
   be read. It used to wait, for up to ten minutes.
+- If the main system was put back to an older state (a backup), a node that
+  knows a later version answers `/latest/` with an error that names both,
+  until the node is started again. With `--keep-reading` it answers from
+  the later one, marked as unconfirmed. It used to give out the later one
+  as the newest.
 - A block that no node in reach has fails within seconds while the main
   system is out, with the reason. That used to wait as well.
 - `chorusdb hand`, and reading what was handed over, no longer need the
