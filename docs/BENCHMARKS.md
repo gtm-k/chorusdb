@@ -489,6 +489,40 @@ other two workloads.
 comparable to published TPC-H Benchmark results, as this implementation
 does not comply with all requirements of the TPC-H Benchmark.</sub>
 
+### 3.8 Passing a new file to a neighbour
+
+Another question than the ones above: one machine has just made a file,
+and two machines next to it want it. The origin and the coordinator are
+far away: 50 Mbit/s each way, 100 ms for a question and its answer. The
+file is a Parquet file of 60 MB, and each neighbour asks DuckDB a question
+that reads all of it. The clock starts when the file is ready on the disk
+of the machine that made it. Three runs each, all answers right.
+
+| The file is | first neighbour has its answer after | second neighbour | sent to the far side | sent by the far side |
+|---|---:|---:|---:|---:|
+| published, and read from the origin (`chorusdb add --no-node`) | 21.1 s (21.1 s to 21.2 s) | 21.9 s (21.9 s to 22.0 s) | 60 MB | 60 MB |
+| published, with the new blocks given to the node beside the writer too (`chorusdb add`) | 11.6 s (11.5 s to 11.6 s) | 12.4 s | 60 MB | 2.3 MB |
+| handed over, not published (`chorusdb hand`) | 0.8 s (0.8 s to 0.9 s) | 1.4 s (1.4 s to 1.5 s) | 0 MB | 0 MB |
+
+The table gives the middle run, and the lowest and highest where they
+differ.
+
+- **Publishing takes 10.6 s of this whatever is done after it.** The
+  origin must have the whole file before a version is signed. Giving the
+  blocks to the node beside the writer saves the second trip over the slow
+  link, not the first.
+- **A file that is handed over does not touch the slow link.** What is
+  given up for that is in [USAGE.md](USAGE.md), section 5: it is in no
+  version, nobody has signed it, and it is gone when no node keeps it.
+- **With the main system next door there is little to gain.** That was
+  not measured.
+- The link is made up, and the nodes share one machine: between real
+  machines, a neighbour is as fast as the network between them.
+
+Run it again:
+`python3 examples/handover/check.py --chorusdb target/release/chorusdb --mb 60`.
+The runs are in `results/handover/runs.csv`.
+
 ---
 
 ## 4. What these runs do not show
@@ -681,4 +715,5 @@ This is not a ClickBench result and was not submitted to ClickBench.
 
 [benchmarks/README.md](../benchmarks/README.md) has the commands. The raw
 files behind every table and chart here are in `results/standard/`: one
-row per question asked, and one row per run.
+row per question asked, and one row per run. Section 3.8 has its own
+script and its own file, named there.

@@ -1,0 +1,10 @@
+run,way,file_mb,passed_on_s,first_neighbour_has_its_answer_s,second_neighbour_has_its_answer_s,sent_to_far_side_mb,sent_by_far_side_mb
+1,"published, --no-node",60,10.6,21.1,21.9,60.0,60.0
+1,"published, --node",60,10.6,11.6,12.4,60.0,2.3
+1,handed over by name,60,0.1,0.8,1.4,0.0,0.0
+2,"published, --no-node",60,10.6,21.1,21.9,60.0,60.0
+2,"published, --node",60,10.6,11.5,12.4,60.0,2.3
+2,handed over by name,60,0.2,0.8,1.4,0.0,0.0
+3,"published, --no-node",60,10.6,21.2,22.0,60.0,60.0
+3,"published, --node",60,10.6,11.6,12.4,60.0,2.3
+3,handed over by name,60,0.2,0.9,1.5,0.0,0.0
