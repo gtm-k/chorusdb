@@ -19,6 +19,9 @@
 /// Weight an observation keeps each time a newer one arrives.
 const KEEP: f64 = 0.85;
 
+/// Orders of fewer kilobytes than this, on average, say nothing about a rate.
+const LEAST_KILOBYTES: f64 = 1.0;
+
 /// Delivery time as a function of bytes on order, for one source.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Speed {
@@ -68,9 +71,10 @@ impl Speed {
         let var = self.sww / self.n - mean_w * mean_w;
         let cov = self.swt / self.n - mean_w * mean_t;
         // Too little spread in w to tell latency from rate (one observation,
-        // or many of the same size): split the time evenly between the two.
+        // or many of the same size): split the time evenly between the two,
+        // unless there was next to nothing on order. That is latency.
         if var <= 1e-6 * (1.0 + mean_w * mean_w) {
-            if mean_w <= 0.0 {
+            if mean_w < LEAST_KILOBYTES {
                 return Some((mean_t, 0.0));
             }
             return Some((mean_t / 2.0, mean_t / 2.0 / mean_w));
@@ -180,6 +184,17 @@ mod tests {
         // 40 ms latency, 8 ms per 100 kB
         let p = s.predict(200_000).unwrap() as i64;
         assert!((p - 56_000).abs() <= 50, "{p}");
+    }
+
+    #[test]
+    fn a_long_row_of_refusals_does_not_make_a_source_look_slow() {
+        let mut s = Speed::new();
+        s.observe(100_000, 48_000);
+        for refusals in 1..2_000 {
+            s.observe(0, 40_000);
+            let p = s.predict(1_000_000).unwrap();
+            assert!(p <= 200_000, "after {refusals} refusals: {p}");
+        }
     }
 
     #[test]
