@@ -538,6 +538,39 @@ fn no_holders(name: Hash) -> Message {
 }
 
 #[test]
+fn clients_do_not_wait_in_a_circle_for_what_nobody_has() {
+    let (mut client, mut net) = start(Memory::new(), 100);
+    client.on_message(COORDINATOR, Message::Welcome { head: signed(1), peers: vec![] }, &mut net);
+    let name = Hash::of(b"gone");
+    let read = net.read(&mut client, &[name]);
+    // Asked while this client may still get it from the origin: it says
+    // nothing yet.
+    client.on_message(5, Message::Get { name }, &mut net);
+    let fetching = vec![(3, 1000), (4, 1000)];
+    let entries = vec![SourceEntry { name, replicas: 0, holders: vec![], fetching }];
+    client.on_message(COORDINATOR, Message::Sources { entries }, &mut net);
+    assert_eq!(net.times(5, &Message::Missing { name }), []);
+    client.on_message(ORIGIN, Message::Missing { name }, &mut net);
+    // From here on it can only wait for one of the others, and says so to
+    // whoever waits for it.
+    let first = if net.times(3, &Message::Get { name }).is_empty() { 4 } else { 3 };
+    assert_eq!(net.times(first, &Message::Get { name }).len(), 1);
+    assert_eq!(net.times(5, &Message::Missing { name }).len(), 1);
+    client.on_message(6, Message::Get { name }, &mut net);
+    assert_eq!(net.times(6, &Message::Missing { name }).len(), 1);
+    for n in [first, 7 - first] {
+        assert_eq!(net.times(n, &Message::Get { name }).len(), 1);
+        client.on_message(n, Message::Missing { name }, &mut net);
+    }
+    assert!(read.try_recv().is_err(), "the neighbours are asked once whether they have it");
+    for n in [3, 4, 5, 6] {
+        client.on_message(n, has(name, &[]), &mut net);
+    }
+    assert_eq!(read.try_recv().unwrap(), Err(Lost::Nobody(name)));
+    assert_eq!(net.now, 0, "all of that at once");
+}
+
+#[test]
 fn a_coordinator_that_stays_silent_is_given_up_on_in_three_seconds() {
     let (mut client, mut net) = start(Memory::new(), 100);
     client.on_message(COORDINATOR, Message::Welcome { head: signed(1), peers: vec![] }, &mut net);

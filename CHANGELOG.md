@@ -74,6 +74,9 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
 - With files in a bucket and `--source-mbit` set, a reader could wait for
   minutes if the main system went silent. The node now reads from the
   bucket without asking after three seconds.
+- If several nodes asked at the same time for something that nobody has any
+  more, they could wait for each other. Their readers were then told only
+  after 15 seconds or more. Nodes no longer wait like that.
 - A node that was refused many times in a row could take a source for far
   slower than it is.
 - `publish`, `add` and `replace` on a swarm whose files stay at a web

@@ -1285,7 +1285,10 @@ is what differs.
   directory names as holding or fetching it, and gives up when none is
   left. With no such client the block is given up as before, with the
   reason. The same now holds in an ordinary swarm for a block of a
-  version the origin no longer keeps and a client still has.
+  version the origin no longer keeps and a client still has. A client that
+  can only wait for another one's fetch tells whoever asks it for the block
+  that it does not have it. Otherwise several could wait for each other in
+  a circle for a block that nobody has.
 - **`publish`, `add` and `replace` are refused** on such a swarm, with a
   line that says to put the file at the address and run `index`. `rm`
   and `ls` work: they only touch lists.

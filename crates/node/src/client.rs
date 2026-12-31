@@ -640,6 +640,16 @@ struct Want {
     failed: BTreeSet<NodeId>,
 }
 
+impl Want {
+    /// The origin does not have it, and all this client does is wait for
+    /// another one that tries to get it. Whoever asks this client for it is
+    /// told that it does not have it: if several wait like that, they may be
+    /// waiting for each other in a circle.
+    fn only_waits(&self) -> bool {
+        self.origin_failed && self.waiting_for_fetcher
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Head,
@@ -1273,6 +1283,9 @@ impl Client {
             w.asked_total = 0;
             w.waiting_for_fetcher = true;
             w.deadline = if patience > 0 { now + patience } else { 0 };
+            if w.only_waits() {
+                self.answer_held(name, None, net);
+            }
         }
         if patience > 0 {
             net.set_timer(patience, token(TOKEN_DEADLINE, 0));
@@ -3222,9 +3235,9 @@ impl Client {
             }
             // Being fetched right now: answer when it is here. (Not if the
             // asker is the one this client is waiting for: one of the two
-            // has to go elsewhere.)
+            // has to go elsewhere. The same goes for a longer circle.)
             None if self.cfg.share_fetches
-                && self.wants.get(&name).is_some_and(|w| w.state != WantState::Asked(from)) =>
+                && self.wants.get(&name).is_some_and(|w| w.state != WantState::Asked(from) && !w.only_waits()) =>
             {
                 let waiting = self.held.entry(name).or_default();
                 if !waiting.contains(&from) {
