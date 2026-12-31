@@ -20,7 +20,10 @@
 //!   machine too. The new version is made and signed as always. When it
 //!   appears, neighbours can read it from here.
 //!
-//! A node takes files only from programs on its own machine.
+//! A node takes files only from programs on its own machine. Which swarm it
+//! is in is asked again on every new connection, before anything is sent
+//! there: by then another node may have taken its place, and what is meant
+//! for one swarm is not to end up in another.
 
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
@@ -73,24 +76,69 @@ fn refused(why: &str) -> io::Error {
     io::Error::other(why.trim_end().to_string())
 }
 
+/// What was answered to a request.
+struct Answer {
+    code: u16,
+    said: String,
+    /// Whether the connection can be used for another.
+    stays_open: bool,
+}
+
+/// Send one request over `conn`, with `body` and its length if it has one.
+fn exchange(
+    conn: &mut BufReader<TcpStream>,
+    request: &str,
+    patience: Duration,
+    body: Option<(u64, &mut dyn Read)>,
+) -> io::Result<Answer> {
+    conn.get_ref().set_read_timeout(Some(patience))?;
+    conn.get_ref().set_write_timeout(Some(patience))?;
+    let length = body.as_ref().map(|(len, _)| format!("Content-Length: {len}\r\n")).unwrap_or_default();
+    let head = format!("{request} HTTP/1.1\r\nHost: {}\r\n{length}\r\n", conn.get_ref().peer_addr()?);
+    let mut stream = conn.get_ref();
+    stream.write_all(head.as_bytes())?;
+    if let Some((len, body)) = body {
+        if io::copy(&mut body.take(len), &mut stream)? != len {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file became shorter while it was read"));
+        }
+    }
+    let head = read_head(conn)?;
+    let length = head.length.ok_or_else(|| refused("the answer does not say how long it is"))?;
+    let mut said = Vec::new();
+    conn.take(length.min(MAX_ANSWER)).read_to_end(&mut said)?;
+    let stays_open = !head.close && length <= MAX_ANSWER && said.len() as u64 == length;
+    Ok(Answer { code: head.code, said: String::from_utf8_lossy(&said).into_owned(), stays_open })
+}
+
+/// Open a connection to the program that answers at `addr`, and ask it
+/// whether it is a node that takes files. If so, returns the key of its swarm
+/// and the most bytes it takes at a time.
+fn open(addr: SocketAddr) -> io::Result<(BufReader<TcpStream>, PublicKey, u64)> {
+    let stream = TcpStream::connect_timeout(&addr, HELLO)?;
+    stream.set_nodelay(true)?;
+    let mut conn = BufReader::new(stream);
+    let Answer { code, said, stays_open } = exchange(&mut conn, "GET /hand", HELLO, None)?;
+    if code != 200 {
+        let no = said.contains("takes no files");
+        return Err(refused(if no { &said } else { "it is not a ChorusDB node that takes files" }));
+    }
+    let fact = |name: &str| said.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
+    let not_a_node = || refused("it is not a ChorusDB node");
+    let swarm = fact("swarm").and_then(parse_hex32).map(PublicKey).ok_or_else(not_a_node)?;
+    let takes = fact("takes").and_then(|n| n.parse().ok()).ok_or_else(not_a_node)?;
+    match stays_open {
+        true => Ok((conn, swarm, takes)),
+        // (On another connection, somebody else may answer.)
+        false => Err(refused("it says who it is and then ends the connection")),
+    }
+}
+
 impl Near {
     /// Ask the program that answers at `addr` whether it is a node that
     /// takes files, and of which swarm.
     pub fn at(addr: SocketAddr) -> io::Result<Near> {
-        let mut near = Near { addr, idle: None, swarm: PublicKey([0; 32]), takes: 0 };
-        let (code, said) = near.request("GET", "/hand", HELLO, 0, &mut io::empty())?;
-        if code != 200 {
-            return Err(refused(if said.contains("takes no files") {
-                &said
-            } else {
-                "it is not a ChorusDB node that takes files"
-            }));
-        }
-        let fact = |name: &str| said.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
-        let not_a_node = || refused("it is not a ChorusDB node");
-        near.swarm = fact("swarm").and_then(parse_hex32).map(PublicKey).ok_or_else(not_a_node)?;
-        near.takes = fact("takes").and_then(|n| n.parse().ok()).ok_or_else(not_a_node)?;
-        Ok(near)
+        let (conn, swarm, takes) = open(addr)?;
+        Ok(Near { addr, idle: Some(conn), swarm, takes })
     }
 
     /// Where the node answers.
@@ -98,41 +146,24 @@ impl Near {
         self.addr
     }
 
-    /// Send one request with a body of `len` bytes; give the answer's code
-    /// and text.
-    fn request(
-        &mut self,
-        method: &str,
-        target: &str,
-        patience: Duration,
-        len: u64,
-        body: &mut dyn Read,
-    ) -> io::Result<(u16, String)> {
+    /// Send the node `len` bytes of `body` for `target`; give the answer's
+    /// code and text.
+    ///
+    /// Ensures: whoever is sent anything has said, on that very connection,
+    /// that it is a node of the swarm `self.swarm`.
+    fn put(&mut self, target: &str, patience: Duration, len: u64, body: &mut dyn Read) -> io::Result<(u16, String)> {
         let mut conn = match self.idle.take() {
             Some(conn) => conn,
-            None => {
-                let stream = TcpStream::connect_timeout(&self.addr, HELLO)?;
-                stream.set_nodelay(true)?;
-                BufReader::new(stream)
-            }
+            None => match open(self.addr)? {
+                (conn, swarm, _) if swarm == self.swarm => conn,
+                _ => return Err(refused("the node that answers there by now is in another swarm")),
+            },
         };
-        conn.get_ref().set_read_timeout(Some(patience))?;
-        conn.get_ref().set_write_timeout(Some(patience))?;
-        let length = if method == "PUT" { format!("Content-Length: {len}\r\n") } else { String::new() };
-        let head = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\n{length}\r\n", self.addr);
-        let mut stream = conn.get_ref();
-        stream.write_all(head.as_bytes())?;
-        if io::copy(&mut body.take(len), &mut stream)? != len {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file became shorter while it was read"));
-        }
-        let head = read_head(&mut conn)?;
-        let length = head.length.ok_or_else(|| refused("the answer does not say how long it is"))?;
-        let mut said = Vec::new();
-        (&mut conn).take(length.min(MAX_ANSWER)).read_to_end(&mut said)?;
-        if !head.close && length <= MAX_ANSWER && said.len() as u64 == length {
+        let answer = exchange(&mut conn, &format!("PUT {target}"), patience, Some((len, body)))?;
+        if answer.stays_open {
             self.idle = Some(conn);
         }
-        Ok((head.code, String::from_utf8_lossy(&said).into_owned()))
+        Ok((answer.code, answer.said))
     }
 
     /// Hand over the file on disk at `path` under the name `name`, and give
@@ -148,12 +179,13 @@ impl Near {
             return Err(refused(&format!("{name:?} cannot be the name of a file")));
         }
         outside_store(path)?;
-        let mut file = fs::File::open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
+        // (Looked at before it is opened: to open a pipe is to wait for
+        // somebody who writes into it.)
+        if !fs::metadata(path)?.is_file() {
             return Err(refused("it is not a file"));
         }
-        let len = meta.len();
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
         if len > self.takes {
             return Err(refused(&format!(
                 "it has {len} bytes, and this node takes at most {} at a time (half of what it may keep: \
@@ -162,7 +194,7 @@ impl Near {
             )));
         }
         let target = format!("/hand/{}", escaped(name, b"-._~/"));
-        let (code, said) = self.request("PUT", &target, PER_FILE, len, &mut file)?;
+        let (code, said) = self.put(&target, PER_FILE, len, &mut file)?;
         match code {
             201 => Ok(said.trim_end().to_string()),
             _ => Err(refused(&said)),
@@ -173,7 +205,7 @@ impl Near {
     fn block(&mut self, blob: &VerifiedBlob) -> io::Result<()> {
         let target = format!("/block/{}", hex32(blob.name().as_bytes()));
         let reused = self.idle.is_some();
-        let mut put = || self.request("PUT", &target, PER_BLOCK, blob.len() as u64, &mut blob.bytes());
+        let mut put = || self.put(&target, PER_BLOCK, blob.len() as u64, &mut blob.bytes());
         let (code, said) = match put() {
             // The node closes a connection on which nothing happens for a
             // while: before the first block, a large folder was read, and
@@ -327,16 +359,23 @@ mod tests {
 
     use super::*;
 
-    /// Something that answers like a node. `answer` is given each connection
-    /// on which a block arrived, after the block has been read. Returns
-    /// where it is, and how many blocks it was sent.
-    fn like_a_node(answer: impl Fn(&mut TcpStream) + Send + Sync + 'static) -> (SocketAddr, Arc<AtomicU64>) {
+    /// Something that answers like a node: at first like one of the swarm
+    /// `ab…`, and from its connection number `other_from` on like one of
+    /// another swarm. `answer` is given each connection on which a block
+    /// arrived, after the block has been read; then the connection ends,
+    /// though nothing was said of that. Returns where it is, and how many
+    /// blocks it was sent.
+    fn like_a_node(
+        other_from: usize,
+        answer: impl Fn(&mut TcpStream) + Send + Sync + 'static,
+    ) -> (SocketAddr, Arc<AtomicU64>) {
         let door = TcpListener::bind("127.0.0.1:0").unwrap();
         let (addr, blocks) = (door.local_addr().unwrap(), Arc::new(AtomicU64::new(0)));
         let (counted, answer) = (blocks.clone(), Arc::new(answer));
         thread::spawn(move || {
-            for stream in door.incoming() {
+            for (i, stream) in door.incoming().enumerate() {
                 let (mut stream, answer, blocks) = (stream.unwrap(), answer.clone(), counted.clone());
+                let swarm = if i < other_from { "ab" } else { "cd" }.repeat(32);
                 thread::spawn(move || {
                     let mut input = BufReader::new(stream.try_clone().unwrap());
                     let mut lines = Vec::new();
@@ -345,15 +384,15 @@ mod tests {
                         if input.read_line(&mut line).unwrap_or(0) == 0 {
                             return;
                         }
-                        if line == "\r\n" {
+                        if line != "\r\n" {
+                            lines.push(line);
+                        } else if lines[0].starts_with("GET ") {
+                            let said = format!("swarm: {swarm}\ntakes: 1000000\n");
+                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}", said.len()).unwrap();
+                            lines.clear();
+                        } else {
                             break;
                         }
-                        lines.push(line);
-                    }
-                    if lines[0].starts_with("GET ") {
-                        let said = format!("swarm: {}\ntakes: 1000000\n", "ab".repeat(32));
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}", said.len());
-                        return; // and the connection ends, though nothing was said of that
                     }
                     let length = lines.iter().find_map(|line| line.strip_prefix("Content-Length: ")).unwrap();
                     io::copy(&mut input.take(length.trim().parse().unwrap()), &mut io::sink()).unwrap();
@@ -371,7 +410,7 @@ mod tests {
 
     #[test]
     fn a_connection_that_ended_while_nothing_was_sent_is_opened_again() {
-        let (addr, blocks) = like_a_node(|stream| {
+        let (addr, blocks) = like_a_node(usize::MAX, |stream| {
             let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
         });
         let near = Near::at(addr).unwrap();
@@ -387,9 +426,26 @@ mod tests {
     }
 
     #[test]
+    fn what_is_meant_for_one_swarm_is_not_sent_to_a_node_of_another() {
+        // One block, and then a node of another swarm answers there.
+        let (addr, blocks) = like_a_node(1, |stream| {
+            let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+        });
+        let mut handing = Handing::to(Near::at(addr).unwrap());
+        for i in 0..5 {
+            handing.give(&blob(i));
+            handing.flush();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let handed = handing.finish();
+        assert_eq!((handed.blobs, blocks.load(Ordering::SeqCst)), (1, 1));
+        assert!(handed.problem.unwrap().contains("another swarm"));
+    }
+
+    #[test]
     fn a_node_that_is_very_slow_is_given_up_on() {
         // It says a little all the time, so that no single wait is long.
-        let (addr, _) = like_a_node(|stream| {
+        let (addr, _) = like_a_node(usize::MAX, |stream| {
             for byte in b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n" {
                 thread::sleep(Duration::from_millis(300));
                 if stream.write_all(&[*byte]).is_err() {

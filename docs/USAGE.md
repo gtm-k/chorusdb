@@ -569,6 +569,8 @@ leaves it out.
   it is signed. If the node stops answering on the way or is very slow, the
   change goes through without it. If a node named with `--node` does not
   answer at the start, the command says so and changes nothing.
+- If a node of another swarm has taken its place meanwhile, that one gets
+  nothing.
 - The node is given at most half of what it may keep (`--cache-mb`). The
   rest of a large change is read from the origin, as before.
 - This helps when the origin is far away or busy. Next to a fast origin

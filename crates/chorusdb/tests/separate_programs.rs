@@ -1872,6 +1872,50 @@ fn a_node_that_fails(key: &str) -> SocketAddr {
     addr
 }
 
+/// A door that leads to a node of the swarm `key` once, for as long as it
+/// takes to say so, and from then on to the node at `other`.
+fn a_node_that_is_replaced(key: &str, other: SocketAddr) -> SocketAddr {
+    let door = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = door.local_addr().unwrap();
+    let said = format!("swarm: {key}\ntakes: 1000000000\n");
+    thread::spawn(move || {
+        for (i, stream) in door.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            if i == 0 {
+                let _ = stream.read(&mut [0u8; 4096]);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}", said.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                continue;
+            }
+            let there = std::net::TcpStream::connect(other).unwrap();
+            let ways = [(&stream, &there), (&there, &stream)].map(|(a, b)| (a.try_clone(), b.try_clone()));
+            for (from, to) in ways {
+                let (mut from, mut to) = (from.unwrap(), to.unwrap());
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    addr
+}
+
+#[test]
+fn a_publish_gives_nothing_to_a_node_of_another_swarm_that_took_the_place_of_its_own() {
+    let data = Folder::new("sp-replaced-data", &[("first.csv", content(1, 900))]);
+    let out = Folder::new("sp-replaced-out", &[("a.bin", content(120, 3 * MIB))]);
+    let stores = ["ours", "theirs"].map(|name| Folder::new(&format!("sp-replaced-{name}"), &[]));
+    let [ours, theirs] = [0, 1].map(|i| serve(Some(&data.0), &stores[i].0, "127.0.0.1:0"));
+    let stranger = node(&theirs, None);
+    let door = a_node_that_is_replaced(ours.fact("key"), stranger.http()).to_string();
+    let (ok, said) = chorusdb(&ours, &["add", path(&out.0.join("a.bin")), "--node", &door]);
+    assert_eq!(status(stranger.http(), "bytes handed over on this machine"), 0, "{said}");
+    assert!(ok && said.contains("published version") && said.contains("another swarm"), "{said}");
+    let reader = node(&ours, None);
+    assert_serves(reader.http(), "/latest/", &[("a.bin", content(120, 3 * MIB))]);
+}
+
 #[test]
 fn what_is_published_can_be_read_from_the_node_next_to_the_writer() {
     let data = Folder::new("sp-near-data", &[("first.csv", content(1, 900))]);
