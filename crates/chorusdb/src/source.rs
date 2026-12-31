@@ -427,6 +427,10 @@ impl Net for Diverting<'_> {
     fn cpu_time(&self, work: Work) -> Micros {
         self.net.cpu_time(work)
     }
+
+    fn reset(&mut self, peer: NodeId) {
+        self.net.reset(peer);
+    }
 }
 
 impl Node for ViaSource {
@@ -478,6 +482,11 @@ impl Node for ViaSource {
         }
         let (inner, mut net) = self.diverting(net);
         inner.on_unreachable(peer, &mut net);
+    }
+
+    fn on_progress(&mut self, peer: NodeId, net: &mut dyn Net) {
+        let (inner, mut net) = self.diverting(net);
+        inner.on_progress(peer, &mut net);
     }
 }
 

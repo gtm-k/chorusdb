@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use chorusdb::hand::{Near, USUAL_NODE};
+use chorusdb::kept::Kept;
 use chorusdb::local::{self, Options};
 use chorusdb::node::{self, NodeOptions};
 use chorusdb::publish::{publish_dir, BLOCK_SIZE};
@@ -36,7 +37,7 @@ Across machines (or several programs on one machine):
     --open takes them from anyone who can reach it.
 
   chorusdb node --join HOST:PORT --key KEY [--http HOST:PORT] [--cache DIR]
-               [--cache-mb M] [--listen HOST:PORT] [--no-sharing]
+               [--cache-mb M] [--listen HOST:PORT] [--no-sharing] [--keep-reading]
                [--source URL] [--sign-in [--region R]]
 
     A node, on each machine that reads. Joins the swarm served at
@@ -58,6 +59,13 @@ Across machines (or several programs on one machine):
     makes this node read them from another address that holds the same
     files, and --sign-in lets it read a private bucket with this
     machine's own key.
+
+    If the machine at --join goes out, nodes go on: they read /v/<number>/
+    and what was handed over (below) from each other, and with --cache they
+    can even be started again meanwhile. /latest/ then says that it cannot
+    be told which version is the newest. With --keep-reading it goes on
+    answering instead, with the newest version this node knows, and marks
+    those answers with the header Chorusdb-Unconfirmed.
 
   chorusdb publish <folder> --join HOST:PORT --key KEY [--dry-run]
 
@@ -203,6 +211,8 @@ every file and can join as a node. Only changing needs a key. See
 SECURITY.md.
 ";
 
+const JOIN_NEEDED: &str = "--join HOST:PORT is needed: `chorusdb serve` prints it";
+
 /// The arguments after the command, taken apart as they are asked for.
 struct Args {
     rest: Vec<String>,
@@ -254,7 +264,7 @@ impl Args {
     fn swarm(&mut self) -> Result<(SocketAddr, PublicKey), String> {
         let join = match self.value("--join")? {
             Some(text) => args_address("--join", &text)?,
-            None => return Err("--join HOST:PORT is needed: `chorusdb serve` prints it".into()),
+            None => return Err(JOIN_NEEDED.into()),
         };
         Ok((join, self.key()?))
     }
@@ -434,11 +444,18 @@ fn run_serve(mut args: Args) -> Result<(), String> {
 }
 
 fn run_node(mut args: Args) -> Result<(), String> {
-    let (join, key) = args.swarm()?;
+    let join = args.value("--join")?.ok_or(JOIN_NEEDED)?;
+    let key = args.key()?;
+    let cache = args.value("--cache")?.map(PathBuf::from);
+    // Where names are looked up may be as far away as the main system: then
+    // the address it had last time will do.
+    let last = || cache.as_ref().and_then(|dir| Kept::load(dir, &key)?.join);
+    let join = args_address("--join", &join).or_else(|e| last().ok_or(e))?;
     let mut options = NodeOptions::new(join, key);
     options.http = args.address("--http", "127.0.0.1:7979")?;
     options.listen = args.address("--listen", "0.0.0.0:0")?;
-    options.cache = args.value("--cache")?.map(PathBuf::from);
+    options.cache = cache;
+    options.keep_reading = args.flag("--keep-reading");
     options.cache_bytes = args.number("--cache-mb", 1024)? << 20;
     options.sharing = !args.flag("--no-sharing");
     options.source = args.value("--source")?;
@@ -448,6 +465,9 @@ fn run_node(mut args: Args) -> Result<(), String> {
     }
     let node = node::start(&options).map_err(|e| format!("cannot start: {e}"))?;
     println!("node: {}", node.id);
+    if let Some(alone) = &node.alone {
+        println!("main system: {alone}");
+    }
     if let Some(address) = &node.source {
         println!("files are read from: {address}");
     }

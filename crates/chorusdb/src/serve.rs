@@ -478,12 +478,17 @@ pub fn start(options: &ServeOptions) -> io::Result<Serving> {
     known.push((COORDINATOR, this_host(coordinator_addr)));
     let nodes_file = options.store.join("nodes");
     let registry = Registry::new(known, COORDINATOR + 1).saving(move |id, addr| {
-        // Losing a line only means that node must start again after this
-        // program restarts.
+        // If a line is lost, the node says where it is again. But its id may
+        // have been given to another one by then.
         if let Ok(mut file) = fs::OpenOptions::new().append(true).create(true).open(&nodes_file) {
-            let _ = writeln!(file, "{id} {addr}");
+            let _ = writeln!(file, "{id} {addr}").and_then(|()| file.sync_data());
         }
     });
+    // Nodes ask who else is there, to find each other while this program is
+    // not running.
+    let coordinator_stats = shared(CoordinatorStats::default());
+    let joined = coordinator_stats.clone();
+    let registry = registry.naming(move || joined.lock().unwrap().members.iter().copied().collect());
     // Every node that joins is told where the files are read from.
     let source = source.map(|address| address.to_string());
     // Nodes are told the address, and to ask the origin before they fetch
@@ -537,7 +542,6 @@ pub fn start(options: &ServeOptions) -> io::Result<Serving> {
         )));
     }
 
-    let coordinator_stats = shared(CoordinatorStats::default());
     let seed = u64::from_le_bytes(random_seed()?[..8].try_into().expect("eight bytes"));
     let head_file = options.store.join("head");
     let save_to = head_file.clone();

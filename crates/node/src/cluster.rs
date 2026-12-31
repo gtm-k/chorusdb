@@ -166,6 +166,8 @@ pub fn build(
             tables: true,
             share_fetches: tuning.share_fetches,
             deadlines: tuning.deadlines,
+            check_every: 0,
+            blocks_elsewhere: false,
         };
         nodes.push(Box::new(Client::new(cfg, workload, report.clone())));
         reports.push(report);

@@ -12,9 +12,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use chorusdb_core::{Hash, Head, SignedHead, Signer};
+use chorusdb_net::registry::Remote;
+use chorusdb_net::tcp::{self, Endpoint, Setup};
+use chorusdb_net::{HolderEntry, Message, Net, Node, NodeId};
+use chorusdb_node::cluster::COORDINATOR;
 
 use common::{content, http, put, send, Folder};
 
@@ -311,7 +318,8 @@ fn killing_a_node_breaks_nothing_and_a_restarted_node_finds_its_cache() {
     let mut damaged = 0;
     for sub in fs::read_dir(&cache.0).unwrap() {
         let sub = sub.unwrap().path();
-        if sub.file_name().unwrap() == "tmp" {
+        // (Beside the blocks: `tmp`, and what the node wrote down.)
+        if sub.file_name().unwrap().len() != 2 {
             continue;
         }
         for file in fs::read_dir(&sub).unwrap() {
@@ -1488,10 +1496,354 @@ fn a_node_takes_only_what_it_should_and_only_from_its_own_machine() {
     let (ok, said) = hand(&door, &[path(&store.0.join("key"))]);
     assert!(!ok && said.contains("store"), "{said}");
 
-    // The coordinator is gone: the file is kept, but nobody can be told.
+    // The main system is gone, and there is nobody to tell. The file is
+    // taken all the same: other nodes ask this one.
     serving.kill();
     let (ok, said) = hand(&door, &[path(&file.0.join("a.bin"))]);
-    assert!(!ok && said.contains("the coordinator does not answer"), "{said}");
+    assert!(ok && said.ends_with("/a.bin\n"), "{said}");
+}
+
+/// The answer to a request, and how long it took.
+fn timed(node: &Program, target: &str) -> (common::Answer, Duration) {
+    let began = Instant::now();
+    (http(node.http(), "GET", target, &[]), began.elapsed())
+}
+
+/// The version an answer goes by that nobody could confirm.
+fn unconfirmed(answer: &common::Answer) -> Option<&str> {
+    answer.header("chorusdb-unconfirmed")
+}
+
+/// The first line of a refusal.
+fn words(answer: &common::Answer) -> String {
+    String::from_utf8_lossy(&answer.body).into_owned()
+}
+
+#[test]
+fn without_the_main_system_nodes_read_from_each_other_even_after_a_restart() {
+    let mut files = three_files();
+    files.push(("nobody.bin", content(90, MIB + 1)));
+    let data = Folder::new("sp-alone-data", &files);
+    let store = Folder::new("sp-alone-store", &[]);
+    let listen = format!("127.0.0.1:{}", two_free_ports());
+    let serving = serve(Some(&data.0), &store.0, &listen);
+    let (join, key) = (serving.fact("join").to_string(), serving.fact("key").to_string());
+    let caches: Vec<Folder> = (0..4).map(|i| Folder::new(&format!("sp-alone-cache-{i}"), &[])).collect();
+    let start = |i: usize, more: &[&str]| {
+        let args = ["node", "--join", &join, "--key", &key, "--http", "127.0.0.1:0", "--cache", path(&caches[i].0)];
+        Program::start(&[&args[..], more].concat())
+    };
+    let start_three = || [start(0, &[]), start(1, &["--keep-reading"]), start(2, &["--keep-reading"])];
+    let [plain, one, two] = start_three();
+    assert_serves(plain.http(), "/latest/", &files[..1]);
+    assert_serves(one.http(), "/latest/", &files[1..3]);
+    let (answer, _) = timed(&one, "/latest/small.csv");
+    assert_eq!(unconfirmed(&answer), None);
+    // (Each node has the list of files of the newest version a moment after
+    // it joins, whether anybody reads there or not. The third reads nothing.)
+    wait_for("the third node to be ready", || files_named(&caches[2].0, "heads") == 1 && blocks_in(&caches[2].0) == 1);
+    wait_for("all to have written down who is there", || {
+        (0..3).all(|i| fs::read_to_string(caches[i].0.join("swarm")).is_ok_and(|s| s.matches("\nnode ").count() == 4))
+    });
+
+    serving.kill();
+    let check = |plain: &Program, one: &Program, two: &Program| {
+        // A version asked for by its number is read as ever.
+        assert_serves(plain.http(), "/v/1/", &files[..3]);
+        // Which one is the newest, only the main system can say. A node
+        // says that, and what it can do, or goes by what it knows.
+        let (answer, took) = timed(plain, "/latest/small.csv");
+        assert_eq!(answer.status, 503);
+        assert!(words(&answer).contains("Version 1 can still be read, under /v/1/"), "{}", words(&answer));
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        for node in [two, one] {
+            let (answer, took) = timed(node, "/latest/sales/big.parquet");
+            assert!((answer.status, &answer.body) == (200, &files[0].1), "{}", answer.status);
+            assert_eq!(unconfirmed(&answer), Some("1"));
+            assert!(took < Duration::from_secs(4), "{took:?}");
+            let (answer, _) = timed(node, "/latest/");
+            assert!(words(&answer).contains("nobody.bin") && unconfirmed(&answer) == Some("1"));
+            let (answer, _) = timed(node, "/version");
+            assert_eq!((&*words(&answer), unconfirmed(&answer)), ("1\n", Some("1")));
+            // Perhaps there is such a file by now.
+            let (answer, _) = timed(node, "/latest/new.bin");
+            assert_eq!((answer.status, unconfirmed(&answer)), (404, Some("1")));
+            let other = [("If-Match", "\"0000000000000000000000000000000000000000000000000000000000000000\"")];
+            let answer = http(node.http(), "GET", "/latest/small.csv", &other);
+            assert_eq!((answer.status, unconfirmed(&answer)), (412, Some("1")));
+        }
+        // Nobody has read this one: that is said, and soon.
+        let (answer, took) = timed(two, "/latest/nobody.bin");
+        assert_eq!(answer.status, 503);
+        assert!(words(&answer).contains("the main system cannot be reached, and none of the 2"), "{}", words(&answer));
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        let (answer, _) = timed(two, &format!("/file/{}/x", "0".repeat(64)));
+        assert_eq!(answer.status, 503, "{}", words(&answer));
+        assert_eq!(status(two.http(), "blocks that failed their check"), 0);
+    };
+    check(&plain, &one, &two);
+
+    // A file made now is handed over and read on another node.
+    let made = content(91, 2 * MIB + 9);
+    let out = Folder::new("sp-alone-out", &[("made.bin", made.clone())]);
+    let (ok, handed) = hand(&plain, &[path(&out.0.join("made.bin"))]);
+    assert!(ok, "{handed}");
+    let handed = handed.trim_end();
+    assert!(timed(&two, handed).0.body == made);
+
+    // Every node is stopped and started again. The main system is still out.
+    for node in [plain, one, two] {
+        node.kill();
+    }
+    let [plain, one, two] = start_three();
+    for node in [&plain, &one, &two] {
+        let said = node.fact("main system");
+        assert!(said.contains("cannot be reached") && said.contains("with version 1 and 2 other nodes"), "{said}");
+    }
+    check(&plain, &one, &two);
+    assert!(timed(&one, handed).0.body == made);
+    // A node that was never in this swarm has nothing to start from, and one
+    // that was in another swarm must not take that for this one.
+    let empty = path(&caches[3].0);
+    for (key, cache) in [(&*key, empty), (&*test_writer().1, path(&caches[0].0))] {
+        let (ok, said) = run(&["node", "--join", &join, "--key", key, "--http", "127.0.0.1:0", "--cache", cache]);
+        assert!(!ok && said.contains("cannot reach the main system at") && said.contains("joined once"), "{said}");
+    }
+
+    // The main system is back, with a newer version. Nobody is told.
+    files[1].1 = content(92, 800);
+    fs::write(data.0.join("small.csv"), &files[1].1).unwrap();
+    let serving = serve(Some(&data.0), &store.0, &listen);
+    assert_eq!(serving.fact("version"), "2");
+    for node in [&plain, &one, &two] {
+        wait_for("the newer version", || {
+            let answer = timed(node, "/latest/small.csv").0;
+            answer.status == 200 && unconfirmed(&answer).is_none() && answer.body == files[1].1
+        });
+        assert_serves(node.http(), "/latest/", &files);
+        assert_eq!(status(node.http(), "current version"), 2);
+    }
+    // It has been told what the nodes hold: a new one finds the file that
+    // was handed over meanwhile.
+    let late = start(3, &[]);
+    assert!(timed(&late, handed).0.body == made);
+}
+
+#[test]
+fn a_main_system_that_comes_back_elsewhere_or_without_its_list_of_nodes_is_found() {
+    let files = three_files();
+    let data = Folder::new("sp-moved-data", &files);
+    let store = Folder::new("sp-moved-store", &[]);
+    let [before, after] = [(); 2].map(|()| format!("127.0.0.1:{}", two_free_ports()));
+    let serving = serve(Some(&data.0), &store.0, &before);
+    let key = serving.fact("key").to_string();
+    let caches: Vec<Folder> = (0..2).map(|i| Folder::new(&format!("sp-moved-cache-{i}"), &[])).collect();
+    let start = |i: usize, join: &str| {
+        Program::start(&["node", "--join", join, "--key", &key, "--http", "127.0.0.1:0", "--cache", path(&caches[i].0)])
+    };
+    let latest = |node: &Program| timed(node, "/latest/small.csv").0.status;
+    let nodes = [start(0, &before), start(1, &before)];
+    for (i, node) in nodes.iter().enumerate() {
+        assert_serves(node.http(), "/latest/", &files);
+        let swarm = caches[i].0.join("swarm");
+        wait_for("it to be written down", || {
+            fs::read_to_string(&swarm).is_ok_and(|s| s.matches("\nnode ").count() == 3)
+        });
+    }
+
+    // Its power failed before the list of nodes was on the disk.
+    serving.kill();
+    wait_for("the nodes to notice", || nodes.iter().all(|node| latest(node) == 503));
+    fs::remove_file(store.0.join("nodes")).unwrap();
+    let serving = serve(Some(&data.0), &store.0, &before);
+    for node in &nodes {
+        wait_for("the main system to be found", || latest(node) == 200);
+    }
+
+    // It gets another address. A node is started with that before the main
+    // system is there, from a folder that names the old one.
+    serving.kill();
+    for node in nodes {
+        node.kill();
+    }
+    let node = start(0, &after);
+    assert_eq!(latest(&node), 503);
+    let _serving = serve(Some(&data.0), &store.0, &after);
+    wait_for("the main system to be found", || latest(&node) == 200);
+    assert_serves(node.http(), "/latest/", &files);
+}
+
+/// A member of the swarm that lies: it shows version notices nobody signed
+/// and an old one, says that it holds whatever it is asked about, and sends
+/// something else.
+#[derive(Default)]
+struct Liar {
+    /// Genuine, but not the newest for long.
+    old: Option<SignedHead>,
+    asked_for: Arc<AtomicUsize>,
+}
+
+impl Liar {
+    /// Join the swarm `serving` serves; returns how many blocks this node has
+    /// been asked for so far.
+    fn join(serving: &Program) -> (Endpoint, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let main = serving.fact("join").parse().unwrap();
+        let (id, book) = Remote::join(main, listener.local_addr().unwrap().port()).unwrap();
+        let (liar, setup) = (Liar::default(), Setup { id, listener, book: Arc::new(book), link: None, registry: None });
+        let asked_for = liar.asked_for.clone();
+        (tcp::start(Box::new(liar), setup).unwrap(), asked_for)
+    }
+
+    fn show_heads(&self, to: NodeId, net: &mut dyn Net) {
+        let Some(old) = self.old else { return };
+        // Signed by somebody else, and a genuine one with another number.
+        let forged = Signer::from_seed([66; 32]).sign(Head { version: 99, manifest: Hash::of(b"99") });
+        let mut altered = old.encode();
+        altered[0] = 77;
+        for head in [old, forged, SignedHead::decode(&altered).unwrap()] {
+            net.send(to, Message::HeadAnnounce { head });
+            net.send(to, Message::HeadIs { head });
+        }
+    }
+}
+
+impl Node for Liar {
+    fn on_start(&mut self, net: &mut dyn Net) {
+        net.send(COORDINATOR, Message::Join);
+    }
+
+    fn on_message(&mut self, from: NodeId, msg: Message, net: &mut dyn Net) {
+        match msg {
+            Message::Welcome { head, .. } => self.old = Some(head),
+            Message::GetHead => self.show_heads(from, net),
+            Message::WhoHas { names } => {
+                self.show_heads(from, net);
+                let holders = vec![net.me()];
+                let entries = names.iter().map(|&name| HolderEntry { name, replicas: 1, holders: holders.clone() });
+                net.send(from, Message::Holders { entries: entries.collect() });
+            }
+            Message::Get { name } | Message::GetIfIdle { name } => {
+                self.asked_for.fetch_add(1, Ordering::SeqCst);
+                net.send(from, Message::Blob { name, bytes: vec![66; MIB].into() });
+            }
+            _ => {}
+        }
+    }
+
+    fn on_timer(&mut self, _token: u64, _net: &mut dyn Net) {}
+}
+
+#[test]
+fn without_the_main_system_a_node_that_lies_is_not_believed() {
+    let mut files = vec![("big.bin", content(96, 12 * MIB)), ("nobody.bin", content(97, 3 * MIB))];
+    let data = Folder::new("sp-liar-data", &files);
+    let store = Folder::new("sp-liar-store", &[]);
+    let serving = serve(Some(&data.0), &store.0, "127.0.0.1:0");
+    let (liar, asked_for) = Liar::join(&serving);
+    let caches: Vec<Folder> = (0..2).map(|i| Folder::new(&format!("sp-liar-cache-{i}"), &[])).collect();
+    let [holder, reader] = [0, 1].map(|i| {
+        let (join, key) = (serving.fact("join"), serving.fact("key"));
+        let node = ["node", "--join", join, "--key", key, "--http", "127.0.0.1:0", "--cache", path(&caches[i].0)];
+        Program::start(&[&node[..], &["--keep-reading"]].concat())
+    });
+    // The liar has seen version 1. This is version 2.
+    wait_for("the liar to be a member", || liar.traffic().recv_msgs > 0);
+    files[0].1 = content(98, 12 * MIB);
+    fs::write(data.0.join("big.bin"), &files[0].1).unwrap();
+    let (ok, said) = publish(&serving, &data.0);
+    assert!(ok, "{said}");
+    let newest = |node: &Program| timed(node, "/version").0;
+    for node in [&holder, &reader] {
+        wait_for("the newest version", || words(&newest(node)) == "2\n");
+    }
+    assert_serves(holder.http(), "/latest/", &files[..1]);
+    wait_for("all to have written down who is there", || {
+        caches
+            .iter()
+            .all(|dir| fs::read_to_string(dir.0.join("swarm")).is_ok_and(|s| s.matches("\nnode ").count() == 4))
+    });
+
+    serving.kill();
+    // Only the liar says that it has this one.
+    let (answer, took) = timed(&reader, "/latest/nobody.bin");
+    assert_eq!(answer.status, 503, "{}", words(&answer));
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert!(asked_for.load(Ordering::SeqCst) > 0, "the liar has not been asked");
+    assert!(status(reader.http(), "blocks that failed their check") > 0);
+    // Whoever says so too, the right bytes come from the one that has them.
+    let (answer, took) = timed(&reader, "/latest/big.bin");
+    assert!(answer.status == 200 && answer.body == files[0].1, "{}", answer.status);
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    // And no version but the newest that was signed counts.
+    for node in [&holder, &reader] {
+        let answer = newest(node);
+        assert_eq!((&*words(&answer), unconfirmed(&answer)), ("2\n", Some("2")));
+    }
+    liar.shutdown();
+}
+
+/// How many files there are called `name` in the folder `dir` itself.
+fn files_named(dir: &Path, name: &str) -> usize {
+    fs::read_dir(dir).unwrap().filter(|entry| entry.as_ref().unwrap().file_name() == name).count()
+}
+
+/// How many blocks a cache folder holds.
+fn blocks_in(dir: &Path) -> usize {
+    let subs = fs::read_dir(dir).unwrap().map(|sub| sub.unwrap());
+    subs.filter(|sub| sub.file_name().len() == 2).map(|sub| fs::read_dir(sub.path()).unwrap().count()).sum()
+}
+
+/// Stop a program where it stands (`STOP`), or let it go on (`CONT`): its
+/// connections stay open, and nothing answers.
+#[cfg(unix)]
+fn signal(program: &Program, signal: &str) {
+    let done = Command::new("kill").args([&format!("-{signal}"), &program.child.id().to_string()]).status().unwrap();
+    assert!(done.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_main_system_that_goes_silent_in_the_middle_of_a_read_is_noticed_in_seconds() {
+    let files = [("big.bin", content(95, 40 * MIB))];
+    let data = Folder::new("sp-silent-data", &files);
+    let store = Folder::new("sp-silent-store", &[]);
+    // Far away, so that the read is under way for a while.
+    let serving = Program::start(&[
+        "serve",
+        path(&data.0),
+        "--store",
+        path(&store.0),
+        "--listen",
+        "127.0.0.1:0",
+        "--origin-delay-ms",
+        "60",
+    ]);
+    let (first, second) = (node(&serving, None), node(&serving, None));
+    assert_serves(first.http(), "/v/1/", &files);
+    assert_serves(second.http(), "/latest/", &[]);
+
+    let began = Instant::now();
+    let (stop, read) = thread::scope(|scope| {
+        let read = scope.spawn(|| http(second.http(), "GET", "/v/1/big.bin", &[]));
+        thread::sleep(Duration::from_millis(40));
+        signal(&serving, "STOP");
+        (began.elapsed(), read.join().unwrap())
+    });
+    assert!(read.status == 200 && read.body == files[0].1, "stopped after {stop:?}, {}", read.status);
+    assert!(began.elapsed() < Duration::from_secs(12), "{:?}", began.elapsed());
+    // Having noticed, neither waits again.
+    let (answer, took) = timed(&second, "/latest/big.bin");
+    assert_eq!(answer.status, 503, "{}", words(&answer));
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    let (answer, took) = timed(&second, "/latest/big.bin");
+    assert!(answer.status == 503 && took < Duration::from_millis(500), "{} {took:?}", answer.status);
+
+    // It goes on as if nothing had happened, and so do they.
+    signal(&serving, "CONT");
+    for node in [&first, &second] {
+        wait_for("the main system to be found again", || timed(node, "/latest/big.bin").0.status == 200);
+    }
 }
 
 /// Something that says it is a node of the swarm with this key and goes

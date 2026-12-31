@@ -15,8 +15,30 @@
 //!
 //! A query reads only chunks named by the manifest fixed in step 2, so it can
 //! never mix two versions, whatever arrives in the meantime.
+//!
+//! ## Without the coordinator
+//!
+//! A client that serves files goes on when it cannot reach the coordinator
+//! and the origin. It is then *cut off*. It takes itself to be so at once
+//! when a connection to the coordinator breaks or is refused, and after
+//! [`SILENCE`] when a question gets no answer. While it is cut off:
+//!
+//! * it knocks at the coordinator every [`RETRY_AFTER`]. Any message from it
+//!   ends the state;
+//! * in place of the directory it asks its neighbours who has a blob
+//!   ([`Message::WhoHas`]). Each answers for itself alone;
+//! * it compares heads with its neighbours and moves up to the newest. The
+//!   signature is what makes a head worth having, not who passes it on;
+//! * a blob that no neighbour has, and that the origin cannot be asked for,
+//!   is given up on in seconds, not waited for.
+//!
+//! What it needs for that it has ready before ([`ClientConfig::check_every`]):
+//! the newest head with its catalog, and who the other clients are
+//! ([`Local::Neighbours`]). What it cannot do: learn of a version that none
+//! of its neighbours has, and make a new one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 
 use chorusdb_core::chunk::{self, StrColumn};
@@ -124,10 +146,81 @@ pub struct ClientConfig {
     /// and try the next source. Off, requests wait for ever (the simulator
     /// never loses a message; a real network does).
     pub deadlines: bool,
+    /// Be ready to go on without the coordinator (only with `deadlines` and
+    /// without `tables`): hold the catalog of the newest head, and ask for
+    /// that head whenever nothing has been heard from the coordinator for
+    /// this long. 0: fetch and ask only what is asked for.
+    pub check_every: Micros,
+    /// Whoever answers for the origin gets blobs whose size is known from
+    /// somewhere else (a web address). They can then be had while the
+    /// origin itself cannot be reached.
+    pub blocks_elsewhere: bool,
 }
 
 /// Called once with the answer to a [`Local`] request.
 pub type Reply<T> = Box<dyn FnOnce(T) + Send>;
+
+/// Called with the signed heads a client is to be started with the next time
+/// ([`Client::noting`]): the one it goes by, then newer ones it knows of.
+pub type OnKnown = Box<dyn FnMut(&[SignedHead]) + Send>;
+
+/// Why a blob could not be had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// The origin does not have it, nor does any other client.
+    Nobody(Hash),
+    /// The coordinator and the origin cannot be reached, and none of the
+    /// `asked` clients that answered has it.
+    CutOff {
+        /// The blob.
+        name: Hash,
+        /// How many other clients said that they do not have it.
+        asked: usize,
+    },
+    /// This client's own store could not give it back, several times over.
+    Store,
+}
+
+impl fmt::Display for Lost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lost::Nobody(name) => write!(f, "the origin does not have {name:?}"),
+            Lost::CutOff { asked: 0, .. } => {
+                write!(f, "this node does not have it, and neither the main system nor any other node can be reached")
+            }
+            Lost::CutOff { asked: 1, .. } => {
+                write!(f, "the main system cannot be reached, and the one other node in reach does not have it either")
+            }
+            Lost::CutOff { asked, .. } => {
+                write!(f, "the main system cannot be reached, and none of the {asked} other nodes in reach has it")
+            }
+            Lost::Store => write!(f, "a block could not be read back from this node's store"),
+        }
+    }
+}
+
+/// The answer to [`Local::Head`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Newest {
+    /// The newest head this client can answer for (`None`: it has heard of
+    /// none). While it is cut off: the newest whose catalog it holds, if it
+    /// holds one at all, and there may be a newer one elsewhere.
+    pub head: Option<Head>,
+    /// This client holds that head's catalog.
+    pub held: bool,
+    /// The coordinator cannot be reached, so nobody has confirmed that
+    /// `head` is the newest there is.
+    pub out: Option<Out>,
+}
+
+/// The coordinator cannot be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Out {
+    /// For how long, in microseconds.
+    pub since: Micros,
+    /// For so long that it is not just being started again.
+    pub settled: bool,
+}
 
 /// What the program a client runs in can ask of it (see
 /// [`Node::on_local`]).
@@ -140,15 +233,16 @@ pub enum Local {
         /// Name and, if known, size of each blob.
         blobs: Vec<(Hash, Option<u32>)>,
         /// Called with the blobs, in the order asked for.
-        reply: Reply<Result<Vec<VerifiedBlob>, String>>,
+        reply: Reply<Result<Vec<VerifiedBlob>, Lost>>,
     },
-    /// The newest head this client has adopted (`None` before the first).
-    /// With `fresh`, the coordinator is asked first: the pull check.
+    /// The newest head this client has adopted. With `fresh`, the
+    /// coordinator is asked first: the pull check. If that cannot be
+    /// reached, the answer comes at once and says so.
     Head {
         /// Ask the coordinator before answering.
         fresh: bool,
         /// Called with the head.
-        reply: Reply<Option<Head>>,
+        reply: Reply<Newest>,
     },
     /// Keep this blob and offer it to other clients, as if it had been
     /// fetched. It comes from a program on this client's machine that made
@@ -162,6 +256,12 @@ pub enum Local {
         /// word of it.
         reply: Reply<()>,
     },
+    /// This blob, if it is held, has just been of use (what it says is kept
+    /// by whoever read it, so it is not read here again).
+    Used(Hash),
+    /// Every other client the program knows an address of, in place of the
+    /// ones it named before. They are asked when the coordinator cannot be.
+    Neighbours(Vec<NodeId>),
 }
 
 /// A [`Local::Need`] not yet answered.
@@ -171,7 +271,7 @@ struct Need {
     pinned: Vec<Hash>,
     /// Times a blob that was held turned out to be gone at hand-over.
     lost: u32,
-    reply: Reply<Result<Vec<VerifiedBlob>, String>>,
+    reply: Reply<Result<Vec<VerifiedBlob>, Lost>>,
 }
 
 /// Change one value: set `column` of table row `row` to `value`.
@@ -274,6 +374,8 @@ pub enum Via {
     Gossip,
     /// It made the write itself.
     OwnWrite,
+    /// It was kept from an earlier run ([`Client::knowing`]).
+    Saved,
 }
 
 /// A client adopted a newer head.
@@ -334,6 +436,11 @@ pub struct ClientStats {
     /// Chunks the cache listed that its store could not give back intact
     /// (a file on disk was removed or damaged). They are fetched again.
     pub lost_from_store: u64,
+    /// Times this client asked its neighbours who has a blob, in place of
+    /// the directory or after it.
+    pub asked_around: u64,
+    /// Times the coordinator was lost.
+    pub cut_offs: u64,
 }
 
 /// Everything a client reports about a run.
@@ -349,6 +456,13 @@ pub struct ClientReport {
     pub stats: ClientStats,
     /// Failures, as text.
     pub errors: Vec<String>,
+    /// The coordinator cannot be reached.
+    pub cut_off: bool,
+    /// Other clients this one is in touch with.
+    pub in_touch: usize,
+    /// The newest signed head, and the newest whose catalog is held if that
+    /// is another ([`Client::knowing`]).
+    pub known: Vec<SignedHead>,
     /// True once every scripted step and scheduled write has finished.
     pub done: bool,
 }
@@ -363,6 +477,13 @@ const TOKEN_REJOIN: u64 = 6;
 const TOKEN_PUMP: u64 = 7;
 const TOKEN_HEAD: u64 = 8;
 const TOKEN_LOOKUP: u64 = 9;
+const TOKEN_SILENCE: u64 = 10;
+const TOKEN_AROUND: u64 = 11;
+const TOKEN_KNOCK: u64 = 12;
+const TOKEN_PROBE: u64 = 13;
+const TOKEN_CHECK: u64 = 14;
+const TOKEN_READY: u64 = 15;
+const TOKEN_ORIGIN: u64 = 16;
 
 fn token(kind: u64, arg: u64) -> u64 {
     kind | (arg << 8)
@@ -376,8 +497,10 @@ const MAX_WRITE_RETRIES: u32 = 8;
 const ORIGIN_BACKOFF_MIN: Micros = 100 * MILLI;
 /// The longest a client leaves a busy origin alone before trying it again.
 const ORIGIN_BACKOFF_MAX: Micros = 3_200 * MILLI;
-/// The least time a client that holds a blob is given to deliver it.
+/// The least and the most time a client that holds a blob is given to deliver
+/// it. (It gets more while bytes of the answer keep coming in.)
 const HOLDER_PATIENCE_MIN: Micros = 5 * SECOND;
+const HOLDER_PATIENCE_QUIET: Micros = 20 * SECOND;
 /// How long to wait for a directory answer, including any rejoin.
 const LOOKUP_PATIENCE: Micros = 5 * SECOND;
 /// The least time a client that is still fetching a blob is given.
@@ -393,12 +516,52 @@ const AVOID_FOR: Micros = 30 * SECOND;
 const RETRY_AFTER: Micros = 2 * SECOND;
 /// A lost coordinator response must not block later file reads indefinitely.
 const HEAD_PATIENCE: Micros = 30 * SECOND;
+/// A coordinator, an origin (while the coordinator is out) or a neighbour
+/// asked who has a blob is taken to be out of reach when it has not been
+/// heard from for this long after a question. A coordinator that was
+/// refused is given this long to be started again before readers are told.
+pub const SILENCE: Micros = 3 * SECOND;
+/// When neither the origin nor the coordinator has been heard from for this
+/// long while the origin has a request, the coordinator is asked whether it
+/// is there. (An origin may take its time over a blob; the coordinator
+/// answers at once.)
+const ORIGIN_QUIET: Micros = SECOND;
+/// When the coordinator is there, but the origin has not sent a byte for this
+/// long after a request, the request or its answer is taken to be lost.
+const ORIGIN_PATIENCE: Micros = 30 * SECOND;
+/// A client is not given more than this, whatever is expected of it and even
+/// if bytes of its answer keep coming in.
+const HOLDER_PATIENCE_MAX: Micros = 120 * SECOND;
+/// Before a blob is given up on, the neighbours are asked once more if their
+/// answers are older than this, or if one of them that had it is gone since:
+/// but not more often than [`MOST_AGAIN`].
+const ANSWERS_AGE: Micros = SECOND;
+const MOST_AGAIN: u32 = 3;
+/// Most neighbours asked who has a blob.
+const MOST_ASKED: usize = 128;
+/// Of those that did not answer last time, how many are asked again (and
+/// not waited for).
+const QUIET_ASKED: usize = 8;
+/// At each knock at the coordinator: how many neighbours that have not been
+/// heard from are greeted, and how many of the others.
+const GREET_QUIET: usize = 16;
+const GREET_OTHERS: usize = 3;
+/// A new head's catalog is fetched this much later, so that a quick series
+/// of versions does not make every client fetch every catalog.
+const READY_AFTER: Micros = SECOND;
+/// Most heads remembered that this client does not hold the catalogs of.
+const MOST_NEWER: usize = 16;
 /// Size assumed for a blob whose size is not known in advance (a manifest).
 const TYPICAL_BLOB: u64 = 100_000;
 /// How fast the smoothed share of "some client has it" answers moves.
 const HIT_WEIGHT: f64 = 1.0 / 16.0;
 /// How fast the smoothed wait for a directory answer moves.
 const DIRECTORY_WEIGHT: f64 = 0.25;
+
+/// How long a client is given that is expected to take `expected`.
+fn patience(expected: u64, least: Micros, most: Micros) -> Micros {
+    PATIENCE_FACTOR.saturating_mul(expected).clamp(least, most)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -455,6 +618,19 @@ struct Want {
     waiting_for_fetcher: bool,
     /// When the request in flight is given up on (0: never).
     deadline: Micros,
+    /// The neighbours have been asked about it ([`Client::ask_around`]).
+    asked_around: bool,
+    /// They are being asked right now.
+    asking_around: bool,
+    /// How often they have been asked once more.
+    asked_again: u32,
+    /// One that said it has it, or was sending it, is gone since.
+    source_gone: bool,
+    /// Those of them that said that they do not have it.
+    denied: BTreeSet<NodeId>,
+    /// Neighbours that said they have it and then did not send it: their
+    /// word on it does not count any more.
+    failed: BTreeSet<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,6 +688,46 @@ struct HeadPull {
     readers: usize,
     operation: bool,
     sent: Micros,
+    /// Asked because the origin has not been heard from since then.
+    origin_quiet_since: Option<Micros>,
+}
+
+/// The coordinator cannot be reached.
+#[derive(Clone, Copy)]
+struct CutOff {
+    /// Nothing has been heard from it since.
+    since: Micros,
+    /// When this client took it to be out of reach.
+    noticed: Micros,
+    /// Readers may be told from then on. Before, it may only be starting
+    /// again.
+    settled_at: Micros,
+    /// No blob is given up on before then.
+    grace_until: Micros,
+    /// The origin has been asked and did not answer, or refused.
+    origin_out: bool,
+    /// The last knock was neither answered nor refused.
+    unanswered: bool,
+}
+
+/// One question to the neighbours: who has these blobs?
+struct Round {
+    question: Vec<Hash>,
+    /// Those that no later round asks about.
+    names: BTreeSet<Hash>,
+    waiting: BTreeSet<NodeId>,
+    /// Those that were asked a second time, because a connection to or from
+    /// them ended meanwhile.
+    again: BTreeSet<NodeId>,
+    asked_at: Micros,
+}
+
+/// The newest head whose catalog this client holds.
+struct Ready {
+    signed: SignedHead,
+    head: Head,
+    /// The catalog is pinned in the cache.
+    pinned: bool,
 }
 
 /// The client node.
@@ -566,10 +782,54 @@ pub struct Client {
     /// A timer to join the coordinator again is running.
     rejoin_due: bool,
 
+    cut_off: Option<CutOff>,
+    /// It is to start without the coordinator ([`Client::carrying_on`]).
+    starts_cut_off: bool,
+    /// Signed heads of an earlier run, until the coordinator is heard from.
+    kept: Vec<SignedHead>,
+    /// The head it went by when an earlier run ended, as long as it does not
+    /// hold the catalog of that one or a newer one. It goes by no older one.
+    floor: Option<SignedHead>,
+    /// When something was last heard from the coordinator and the origin.
+    coordinator_heard: Micros,
+    /// When the coordinator last said which head is the newest.
+    head_heard: Micros,
+    origin_heard: Micros,
+    /// When this client asked to join and has had no answer.
+    join_sent: Option<Micros>,
+    /// When the timer that watches for the coordinator's silence is due.
+    silence_due: Option<Micros>,
+    /// The timer that watches the requests to the origin is running.
+    origin_timer: bool,
+    /// A confirmation of the newest head is due although nobody asks.
+    check_due: bool,
+    /// Counts the times the coordinator was lost: timers set for an earlier
+    /// time are ignored.
+    knocks: u64,
+    /// Other clients the program knows an address of.
+    neighbours: BTreeSet<NodeId>,
+    /// Those of them that were asked something and did not answer. They
+    /// are asked, but not waited for, until they are heard from.
+    quiet: BTreeSet<NodeId>,
+    /// Other clients heard from since (and, while this one is cut off, since
+    /// then).
+    in_touch: BTreeSet<NodeId>,
+    /// When something was last heard from each of them.
+    heard_at: BTreeMap<NodeId, Micros>,
+    rounds: Vec<Round>,
+    around_timer: bool,
+    ready: Option<Ready>,
+    /// Genuine heads newer than that one, oldest first. This client does not
+    /// hold their catalogs.
+    newer: Vec<(Head, SignedHead)>,
+    ready_due: bool,
+    grace_timer: u64,
+    on_known: Option<OnKnown>,
+
     /// Local requests for blobs that are still being fetched.
     needs: Vec<Need>,
     /// Local requests waiting for the coordinator's answer to `GetHead`.
-    head_waiters: VecDeque<Reply<Option<Head>>>,
+    head_waiters: VecDeque<Reply<Newest>>,
     head_pull: Option<HeadPull>,
     /// Count interrupted pulls. Their replies can arrive after a reconnect.
     head_epoch: u64,
@@ -640,6 +900,29 @@ impl Client {
             avoid: BTreeMap::new(),
             origin_down_until: 0,
             rejoin_due: false,
+            cut_off: None,
+            starts_cut_off: false,
+            kept: Vec::new(),
+            floor: None,
+            coordinator_heard: 0,
+            head_heard: 0,
+            origin_heard: 0,
+            join_sent: None,
+            silence_due: None,
+            origin_timer: false,
+            check_due: false,
+            knocks: 0,
+            neighbours: BTreeSet::new(),
+            quiet: BTreeSet::new(),
+            in_touch: BTreeSet::new(),
+            heard_at: BTreeMap::new(),
+            rounds: Vec::new(),
+            around_timer: false,
+            ready: None,
+            newer: Vec::new(),
+            ready_due: false,
+            grace_timer: 0,
+            on_known: None,
             needs: Vec::new(),
             head_waiters: VecDeque::new(),
             head_pull: None,
@@ -655,6 +938,58 @@ impl Client {
         }
     }
 
+    /// Call `on_known` with the signed heads this client knows (the newest,
+    /// and the newest it holds the catalog of) each time they change, before
+    /// it answers anyone with them. Handed to the client after a
+    /// restart ([`Client::knowing`]), they make sure that it never answers
+    /// with an older one while the coordinator is out.
+    pub fn noting(mut self, on_known: OnKnown) -> Client {
+        self.on_known = Some(on_known);
+        self
+    }
+
+    /// The signed heads from an earlier run ([`Client::noting`]). They count
+    /// until the coordinator is first heard from: if it goes out before
+    /// that, this client goes by them.
+    ///
+    /// Ensures: a head not signed with the coordinator's key is not used.
+    pub fn knowing(mut self, kept: &[SignedHead]) -> Client {
+        self.kept = kept.iter().copied().filter(|s| s.verify(&self.cfg.coordinator_key).is_ok()).collect();
+        self.kept.sort_by_key(|signed| signed.claimed().version);
+        self.floor = self.kept.first().copied();
+        if let Some(signed) = self.floor {
+            self.note_head(signed.claimed(), signed);
+        }
+        self
+    }
+
+    /// Start without the coordinator, which cannot be reached, from the
+    /// heads of an earlier run ([`Client::knowing`]) and with these
+    /// `neighbours`.
+    pub fn carrying_on(mut self, neighbours: Vec<NodeId>) -> Client {
+        self.adopt_kept(0);
+        self.neighbours.extend(neighbours);
+        self.starts_cut_off = true;
+        self
+    }
+
+    /// Go by the heads of an earlier run.
+    fn adopt_kept(&mut self, now: Micros) {
+        let kept = std::mem::take(&mut self.kept);
+        for signed in &kept {
+            if let Adopt::Newer(head) = adopt(self.head.as_ref(), signed, &self.cfg.coordinator_key) {
+                self.head = Some(head);
+                self.signed_head = Some(*signed);
+                self.report.lock().unwrap().heads.push(HeadEvent { at: now, version: head.version, via: Via::Saved });
+            }
+            self.note_head(signed.claimed(), *signed);
+        }
+        if !kept.is_empty() {
+            self.hold_ready();
+            self.known_changed();
+        }
+    }
+
     fn stat(&self, f: impl FnOnce(&mut ClientStats)) {
         f(&mut self.report.lock().unwrap().stats);
     }
@@ -664,14 +999,15 @@ impl Client {
     /// Keep one pull in flight. Readers arriving later share the next pull:
     /// the coordinator may already have sent its answer to this one.
     fn pull_head(&mut self, net: &mut dyn Net) {
-        if self.head_pull.is_some() || self.rejoin_due {
+        if self.head_pull.is_some() || self.rejoin_due || self.cut_off.is_some() {
             return;
         }
         let readers = self.head_waiters.len();
         let operation = self.op.as_ref().is_some_and(|op| op.phase == Phase::Head);
-        if readers > 0 || operation {
-            self.head_pull = Some(HeadPull { readers, operation, sent: net.now() });
-            if self.cfg.deadlines && readers > 0 && !self.head_timer {
+        let check = std::mem::take(&mut self.check_due);
+        if readers > 0 || operation || check {
+            self.head_pull = Some(HeadPull { readers, operation, sent: net.now(), origin_quiet_since: None });
+            if self.cfg.deadlines && (readers > 0 || check) && !self.head_timer {
                 self.head_timer = true;
                 net.set_timer(HEAD_PATIENCE, token(TOKEN_HEAD, 0));
             }
@@ -683,14 +1019,27 @@ impl Client {
                 epoch => Message::GetHeadFor { epoch },
             };
             net.send(self.cfg.coordinator, msg);
+            self.watch_coordinator(net);
         }
+    }
+
+    /// What this client answers when it is asked for the newest head.
+    fn newest(&self, now: Micros) -> Newest {
+        let ready = self.ready.as_ref().map(|r| r.head);
+        let head = match self.cut_off {
+            None => self.head,
+            Some(_) => ready.or(self.head),
+        };
+        let out = |cut: CutOff| Out { since: now.saturating_sub(cut.since), settled: now >= cut.settled_at };
+        Newest { head, held: head.is_some() && head == ready, out: self.cut_off.map(out) }
     }
 
     fn pulled_head(&mut self, head: SignedHead, net: &mut dyn Net) {
         let Some(pull) = self.head_pull.take() else { return };
         self.observe_head(head, None, Via::Pull, net);
+        let newest = self.newest(net.now());
         for reply in self.head_waiters.drain(..pull.readers) {
-            reply(self.head);
+            reply(newest);
         }
         if pull.operation {
             self.op_on_head(net);
@@ -709,7 +1058,7 @@ impl Client {
             return;
         }
         for reply in self.head_waiters.drain(..pull.readers) {
-            reply(None);
+            reply(Newest { head: None, held: false, out: None });
         }
         self.head_pull = None;
         self.head_epoch += 1;
@@ -718,6 +1067,20 @@ impl Client {
 
     /// Consider a signed head from anywhere. Returns true if it was adopted.
     fn observe_head(&mut self, signed: SignedHead, from: Option<NodeId>, via: Via, net: &mut dyn Net) -> bool {
+        if matches!(via, Via::Join | Via::Pull) {
+            self.head_heard = net.now();
+            let goes_by = self.ready.as_ref().map(|ready| ready.signed).or(self.floor);
+            let gone_back = goes_by.is_some_and(|kept| kept.claimed().version > signed.claimed().version);
+            if self.head.is_none() && gone_back && signed.verify(&self.cfg.coordinator_key).is_ok() {
+                // The coordinator has the last word, even if it has gone back
+                // since the earlier run.
+                self.newer.clear();
+                self.floor = None;
+                if let Some(last) = self.ready.take().filter(|last| last.pinned) {
+                    self.cache.unpin(&last.head.manifest);
+                }
+            }
+        }
         match adopt(self.head.as_ref(), &signed, &self.cfg.coordinator_key) {
             Adopt::Newer(head) => {
                 self.signed_head = Some(signed);
@@ -731,6 +1094,11 @@ impl Client {
                     // Fetch the new manifest now, so the next query need not wait for it.
                     None if self.cfg.tables => self.want(head.manifest, Kind::Manifest, None),
                     None => {}
+                }
+                if self.carries_on() {
+                    self.note_head(head, signed);
+                    self.known_changed();
+                    self.get_ready_soon(net);
                 }
                 if self.cfg.peer_sharing {
                     let mut targets: Vec<NodeId> = self.peers.iter().copied().filter(|p| Some(*p) != from).collect();
@@ -807,6 +1175,12 @@ impl Client {
                 fetchers: Vec::new(),
                 waiting_for_fetcher: false,
                 deadline: 0,
+                asked_around: false,
+                asking_around: false,
+                asked_again: 0,
+                source_gone: false,
+                denied: BTreeSet::new(),
+                failed: BTreeSet::new(),
             },
         );
     }
@@ -839,8 +1213,12 @@ impl Client {
         let on_order = self.on_order.entry(source).or_insert(0);
         *on_order += own;
         let total = *on_order;
-        let patience = if self.cfg.deadlines && source != self.cfg.origin {
-            (PATIENCE_FACTOR * self.expect(source, 0)).max(HOLDER_PATIENCE_MIN)
+        // The origin is waited for, unless there is reason to think that it
+        // is out of reach like the coordinator.
+        let bounded = source != self.cfg.origin
+            || (self.cut_off.is_some() && self.wants.get(&name).is_some_and(|w| self.needs_origin(w)));
+        let patience = if self.cfg.deadlines && bounded {
+            patience(self.expect(source, 0), HOLDER_PATIENCE_MIN, HOLDER_PATIENCE_QUIET)
         } else {
             0
         };
@@ -857,6 +1235,9 @@ impl Client {
         }
         self.active += 1;
         *self.active_per_source.entry(source).or_insert(0) += 1;
+        if source == self.cfg.origin {
+            self.watch_origin(net);
+        }
         if patience > 0 {
             net.set_timer(patience, token(TOKEN_DEADLINE, 0));
         }
@@ -870,7 +1251,8 @@ impl Client {
     /// Ask `peer`, which is still fetching `name` itself, to send it when it
     /// has it. `expected` is how long that is thought to take.
     fn ask_fetcher(&mut self, name: Hash, peer: NodeId, expected: u64, net: &mut dyn Net) {
-        let patience = if self.cfg.deadlines { (PATIENCE_FACTOR * expected).max(FETCHER_PATIENCE_MIN) } else { 0 };
+        let patience =
+            if self.cfg.deadlines { patience(expected, FETCHER_PATIENCE_MIN, HOLDER_PATIENCE_MAX) } else { 0 };
         let now = net.now();
         if let Some(w) = self.wants.get_mut(&name) {
             w.fetchers.retain(|(p, _)| *p != peer);
@@ -939,21 +1321,66 @@ impl Client {
     /// Give up on every request to a client whose time has run out.
     fn check_deadlines(&mut self, net: &mut dyn Net) {
         let now = net.now();
-        let late: Vec<(Hash, NodeId, bool)> = self
+        let late: Vec<(Hash, NodeId, Micros, bool)> = self
             .wants
             .iter()
             .filter_map(|(name, w)| match w.state {
-                WantState::Asked(p) if w.deadline != 0 && w.deadline <= now => Some((*name, p, w.waiting_for_fetcher)),
+                WantState::Asked(p) if w.deadline != 0 && w.deadline <= now => {
+                    Some((*name, p, w.asked_at, w.waiting_for_fetcher))
+                }
                 _ => None,
             })
             .collect();
-        for (name, peer, was_fetching) in late {
+        let mut origin_silent = false;
+        for (name, peer, asked_at, was_fetching) in late {
+            if peer == self.cfg.origin {
+                match self.cut_off {
+                    Some(_) => origin_silent = true,
+                    // The coordinator is back since: the origin gets the
+                    // time it needs.
+                    None => {
+                        if let Some(w) = self.wants.get_mut(&name) {
+                            w.deadline = 0;
+                        }
+                    }
+                }
+                continue;
+            }
             // A client that holds a blob and does not send it is not to be
             // relied on; one that was still fetching it may only be slow.
-            if !was_fetching {
-                self.give_up_on(peer, now);
-            }
             self.abandon(name, peer, net);
+            if was_fetching {
+                continue;
+            }
+            self.give_up_on(peer, now);
+            if self.heard_at.get(&peer).is_some_and(|at| *at > asked_at) {
+                // It is there, but does not send what it says it has. Until
+                // it may be asked again, its word does not count.
+                self.abandon_all(peer, net);
+            } else if self.carries_on() {
+                self.not_answering(peer, net);
+            }
+        }
+        if origin_silent {
+            self.origin_silent(net);
+        }
+    }
+
+    /// Bytes from `peer` keep coming in: it is slow, not gone.
+    fn more_time(&mut self, peer: NodeId, net: &mut dyn Net) {
+        let now = net.now();
+        let mut extended = false;
+        for w in self.wants.values_mut() {
+            if w.state == WantState::Asked(peer) && w.deadline != 0 {
+                let until = (now + HOLDER_PATIENCE_MIN).min(w.asked_at + HOLDER_PATIENCE_MAX);
+                if until > w.deadline {
+                    w.deadline = until;
+                    extended = true;
+                }
+            }
+        }
+        if extended {
+            net.set_timer(HOLDER_PATIENCE_MIN, token(TOKEN_DEADLINE, 0));
         }
     }
 
@@ -1014,12 +1441,21 @@ impl Client {
                 w.lookup_at = now;
             } else if !rejoining || w.looked_up {
                 continue;
+            } else if std::mem::take(&mut w.asking_around) {
+                // Not all of the neighbours have answered: should it come to
+                // that, they are asked again.
+                w.asked_around = false;
+                w.lookup_at = now;
             }
             lookups.push(*name);
+        }
+        if self.cut_off.is_some() {
+            return self.ask_around(lookups, net);
         }
         if !lookups.is_empty() {
             self.stat(|s| s.lookups += 1);
             net.send(self.cfg.coordinator, Message::WhoHas { names: lookups });
+            self.watch_coordinator(net);
             if self.cfg.deadlines && !self.lookup_timer {
                 self.lookup_timer = true;
                 net.set_timer(LOOKUP_PATIENCE, token(TOKEN_LOOKUP, 0));
@@ -1064,6 +1500,9 @@ impl Client {
     /// the limits allow, choosing each source by the configured policy.
     fn pump_fetch(&mut self, net: &mut dyn Net) {
         self.look_up(net, false);
+        if self.cut_off.is_some() {
+            self.settle(net);
+        }
         if self.cfg.peer_sharing && self.cfg.source == SourcePolicy::Soonest {
             return self.pump_soonest(net);
         }
@@ -1098,7 +1537,7 @@ impl Client {
                 // No client has it (or none is left to try): the origin must
                 // serve it.
                 if w.candidates.is_empty() {
-                    if !origin_up {
+                    if !origin_up || !self.can_ask_origin(w) {
                         continue;
                     }
                     chosen = Some((*name, self.cfg.origin, false));
@@ -1135,9 +1574,11 @@ impl Client {
             }
             let now = net.now();
             // As in `OriginWhileIdle`: not while the origin asked to be left
-            // alone, and after a refusal one request at a time.
+            // alone, and after a refusal one request at a time. While this
+            // client is cut off, only if the origin is heard from.
             let origin_up = now >= self.origin_down_until;
             let origin_open = origin_up
+                && self.cut_off.is_none_or(|cut| !cut.origin_out && self.origin_heard > cut.noticed)
                 && now >= self.origin_busy_until
                 && (self.origin_backoff == 0 || !self.wants.values().any(|w| w.if_idle));
             // (blob, source, ask with `GetIfIdle`)
@@ -1183,10 +1624,14 @@ impl Client {
                                 break;
                             }
                             if w.origin_failed {
+                                if w.asking_around {
+                                    continue; // a neighbour may have it
+                                }
                                 lost = Some(*name);
                                 break;
                             }
-                            if !room || !origin_up {
+                            let gone_for_now = !origin_up && self.needs_origin(w);
+                            if !room || gone_for_now || !self.can_ask_origin(w) {
                                 continue;
                             }
                             // No client has it (or none is left to try): the
@@ -1284,7 +1729,9 @@ impl Client {
                     waited = Some(waited.unwrap_or(0).max(now.saturating_sub(w.lookup_at)));
                     self.hit.nudge(if holders.is_empty() { 0.0 } else { 1.0 }, HIT_WEIGHT);
                     self.rng.shuffle(&mut holders);
-                    w.candidates = holders;
+                    // A neighbour may have said that it has it already.
+                    holders.retain(|h| !w.candidates.contains(h));
+                    w.candidates.extend(holders);
                     w.fetchers = e
                         .fetching
                         .iter()
@@ -1350,6 +1797,9 @@ impl Client {
         if source != self.cfg.origin {
             if let Some(w) = self.wants.get_mut(&name) {
                 w.state = WantState::Ready;
+                if self.cut_off.is_some() {
+                    w.failed.insert(source);
+                }
             }
             return;
         }
@@ -1365,8 +1815,27 @@ impl Client {
         self.lost(name, net);
     }
 
-    /// Nobody can supply `name`: whatever waits for it fails.
+    /// Nobody can supply `name`: whatever waits for it fails. But if the
+    /// neighbours have not been asked, they are first: one of them may have
+    /// it that the directory does not know of, because it is cut off.
     fn lost(&mut self, name: Hash, net: &mut dyn Net) {
+        let mut why = Lost::Nobody(name);
+        if let Some(w) = self.wants.get_mut(&name) {
+            if w.asking_around {
+                (w.origin_failed, w.if_idle) = (true, false);
+                w.state = if w.looked_up { WantState::Ready } else { WantState::LookupSent };
+                return;
+            }
+            if !w.asked_around && self.cfg.peer_sharing && self.cfg.deadlines && !self.cfg.tables {
+                w.origin_failed = true;
+                w.if_idle = false;
+                w.state = WantState::Ready;
+                return self.ask_around(vec![name], net);
+            }
+            if self.cut_off.is_some() && !w.origin_failed {
+                why = Lost::CutOff { name, asked: w.denied.len() };
+            }
+        }
         self.wants.remove(&name);
         self.answer_held(name, None, net);
         let depends = self
@@ -1381,7 +1850,7 @@ impl Client {
             if self.needs[i].waiting.contains(&name) {
                 let need = self.needs.swap_remove(i);
                 self.release_pins(&need.pinned, net);
-                (need.reply)(Err(format!("the origin does not have {name:?}")));
+                (need.reply)(Err(why));
             } else {
                 i += 1;
             }
@@ -1411,6 +1880,9 @@ impl Client {
             Ok(b) if size.is_none_or(|s| s as usize == b.len()) => b,
             _ => {
                 self.stat(|s| s.verify_failures += 1);
+                if self.carries_on() && from != self.cfg.origin {
+                    self.give_up_on(from, net.now());
+                }
                 self.source_failed(name, from, net);
                 return;
             }
@@ -1445,6 +1917,9 @@ impl Client {
         let name = blob.name();
         let len = blob.len() as u64;
         self.cache.insert(blob, replicas);
+        if self.newer.iter().any(|(head, _)| head.manifest == name) {
+            self.hold_ready();
+        }
         // cache = seed: offer it to others
         self.chunks_changed(vec![name], true, net);
         let mut ready = false;
@@ -1488,7 +1963,7 @@ impl Client {
     fn local_need(
         &mut self,
         blobs: Vec<(Hash, Option<u32>)>,
-        reply: Reply<Result<Vec<VerifiedBlob>, String>>,
+        reply: Reply<Result<Vec<VerifiedBlob>, Lost>>,
         net: &mut dyn Net,
     ) {
         let names: Vec<Hash> = blobs.iter().map(|b| b.0).collect();
@@ -1503,6 +1978,10 @@ impl Client {
             } else {
                 self.want(name, Kind::Chunk, size);
                 need.waiting.insert(name);
+                if let Some(w) = self.wants.get_mut(&name).filter(|w| w.origin_failed) {
+                    // It may have been published since the origin was asked.
+                    (w.origin_failed, w.asked_around) = (false, w.asking_around);
+                }
             }
         }
         if need.waiting.is_empty() {
@@ -1564,7 +2043,7 @@ impl Client {
         if gone.is_empty() || need.lost >= 3 {
             self.release_pins(&need.pinned, net);
             let all = gone.is_empty().then_some(blobs);
-            (need.reply)(all.ok_or_else(|| String::from("a block could not be read back from this node's store")));
+            (need.reply)(all.ok_or(Lost::Store));
             return;
         }
         need.lost += 1;
@@ -1654,7 +2133,9 @@ impl Client {
     /// evicted: now, or with the rest when the current question ends,
     /// depending on [`ClientConfig::announce`].
     fn chunks_changed(&mut self, names: Vec<Hash>, stored: bool, net: &mut dyn Net) {
-        if !self.cfg.peer_sharing || names.is_empty() {
+        // While it is cut off there is nobody to tell. The directory hears of
+        // everything held here when the coordinator is back.
+        if !self.cfg.peer_sharing || names.is_empty() || self.cut_off.is_some() {
             return;
         }
         match self.cfg.announce {
@@ -1678,6 +2159,9 @@ impl Client {
     /// Send the directory what it has not been told: for every chunk stored
     /// or evicted since the last time, whether this client holds it now.
     fn tell_directory(&mut self, net: &mut dyn Net) {
+        if self.cut_off.is_some() {
+            self.untold.clear();
+        }
         if self.untold.is_empty() {
             return;
         }
@@ -2063,7 +2547,659 @@ impl Client {
         self.pull_head(net);
     }
 
+    // ---------------------------------------------- without the coordinator
+
+    /// Does this client go on when the coordinator cannot be reached?
+    fn carries_on(&self) -> bool {
+        self.cfg.deadlines && !self.cfg.tables
+    }
+
+    /// A question has gone out to the coordinator: notice if it stays
+    /// silent.
+    fn watch_coordinator(&mut self, net: &mut dyn Net) {
+        if self.carries_on() && self.cut_off.is_none() {
+            self.check_silence_in(SILENCE, net);
+        }
+    }
+
+    /// One timer is enough, unless a later one is due sooner.
+    fn check_silence_in(&mut self, delay: Micros, net: &mut dyn Net) {
+        let due = net.now() + delay;
+        if self.silence_due.is_none_or(|set| due < set) {
+            self.silence_due = Some(due);
+            net.set_timer(delay, token(TOKEN_SILENCE, 0));
+        }
+    }
+
+    fn check_silence(&mut self, net: &mut dyn Net) {
+        if self.silence_due.is_none_or(|due| net.now() < due) {
+            return; // one that a sooner one has taken the place of
+        }
+        self.silence_due = None;
+        if self.cut_off.is_some() {
+            return;
+        }
+        let asked = |w: &Want| !w.looked_up && !w.asking_around && w.state != WantState::NeedLookup;
+        let looking = |w: &Want| asked(w).then_some(w.lookup_at);
+        let oldest = self.wants.values().filter_map(looking).chain(self.join_sent);
+        let quiet_since = |pull: &HeadPull| pull.origin_quiet_since.filter(|since| self.origin_heard <= *since);
+        let pulled = self.head_pull.as_ref().map(|pull| quiet_since(pull).unwrap_or(pull.sent));
+        let Some(oldest) = oldest.chain(pulled).min() else { return };
+        // It answers in the order it was asked, so whatever was heard since
+        // shows that it is there.
+        let since = oldest.max(self.coordinator_heard);
+        let silent = net.now().saturating_sub(since);
+        if silent >= SILENCE {
+            self.lose_coordinator(since, true, net);
+        } else {
+            self.check_silence_in(SILENCE - silent, net);
+        }
+    }
+
+    /// Since when has the origin owed an answer and not been heard from?
+    /// (Not counting blobs that come from elsewhere.)
+    fn origin_quiet_since(&self) -> Option<Micros> {
+        let asked = |w: &&Want| w.state == WantState::Asked(self.cfg.origin) && self.needs_origin(w);
+        let oldest = self.wants.values().filter(asked).map(|w| w.asked_at).min()?;
+        Some(oldest.max(self.origin_heard))
+    }
+
+    /// A request has gone out to the origin. It gets the time it needs, but
+    /// if it is quiet, see whether the coordinator is still there.
+    fn watch_origin(&mut self, net: &mut dyn Net) {
+        if self.carries_on() && self.cut_off.is_none() && !self.origin_timer {
+            self.origin_timer = true;
+            net.set_timer(ORIGIN_QUIET, token(TOKEN_ORIGIN, 0));
+        }
+    }
+
+    fn check_origin(&mut self, net: &mut dyn Net) {
+        self.origin_timer = false;
+        if self.cut_off.is_some() {
+            return;
+        }
+        let Some(since) = self.origin_quiet_since() else { return };
+        self.origin_timer = true;
+        if net.now().saturating_sub(since) >= ORIGIN_PATIENCE {
+            net.set_timer(ORIGIN_QUIET, token(TOKEN_ORIGIN, 0));
+            return self.origin_silent(net);
+        }
+        let since = since.max(self.coordinator_heard);
+        let quiet = net.now().saturating_sub(since);
+        if quiet < ORIGIN_QUIET {
+            return net.set_timer(ORIGIN_QUIET - quiet, token(TOKEN_ORIGIN, 0));
+        }
+        net.set_timer(ORIGIN_QUIET, token(TOKEN_ORIGIN, 0));
+        if self.head_pull.is_none() {
+            self.check_due = true;
+            self.pull_head(net);
+            if let Some(pull) = &mut self.head_pull {
+                pull.origin_quiet_since = Some(since);
+                self.check_silence_in(SILENCE.saturating_sub(quiet).max(ORIGIN_QUIET), net);
+            }
+        }
+    }
+
+    /// The coordinator cannot be reached: nothing has been heard from it
+    /// since `since`. `silent`: it did not answer, rather than refuse.
+    fn lose_coordinator(&mut self, since: Micros, silent: bool, net: &mut dyn Net) {
+        if self.cut_off.is_some() {
+            return;
+        }
+        let now = net.now();
+        let mut cut = CutOff {
+            since,
+            noticed: now,
+            settled_at: since + SILENCE,
+            grace_until: since + SILENCE,
+            origin_out: false,
+            unanswered: silent,
+        };
+        self.adopt_kept(now);
+        if std::mem::take(&mut self.starts_cut_off) {
+            // The program has tried to reach it already.
+            cut.settled_at = now;
+        }
+        self.cut_off = Some(cut);
+        {
+            let mut report = self.report.lock().unwrap();
+            report.cut_off = true;
+            report.stats.cut_offs += 1;
+        }
+        // Whatever it still says to earlier questions answers no later one.
+        self.head_epoch += 1;
+        self.head_pull = None;
+        self.join_sent = None;
+        self.untold.clear();
+        self.in_touch.clear();
+        self.show_in_touch();
+        let newest = self.newest(now);
+        for reply in std::mem::take(&mut self.head_waiters) {
+            reply(newest);
+        }
+        // Who has what, the neighbours have to say now. Those the coordinator
+        // named may be out of reach as well.
+        let names = self.wants.iter_mut().filter(|(_, w)| !w.asking_around && w.state != WantState::NeedLookup);
+        let names = names.map(|(name, w)| {
+            w.candidates.clear();
+            w.fetchers.clear();
+            *name
+        });
+        let names = names.collect();
+        self.greet(usize::MAX, usize::MAX, net);
+        self.ask_around(names, net);
+        // The origin may be gone as well, without a word.
+        if silent && self.origin_quiet_since().is_some_and(|since| now.saturating_sub(since) >= SILENCE) {
+            self.origin_silent(net);
+        }
+        let mut asked = false;
+        for name in self.wants.keys().copied().collect::<Vec<_>>() {
+            let needs_origin = self.wants.get(&name).is_some_and(|w| self.needs_origin(w));
+            if let Some(w) = self.wants.get_mut(&name) {
+                let WantState::Asked(source) = w.state else { continue };
+                if source != self.cfg.origin || needs_origin {
+                    w.deadline = now + HOLDER_PATIENCE_MIN;
+                    asked = true;
+                }
+            }
+        }
+        if asked {
+            net.set_timer(HOLDER_PATIENCE_MIN, token(TOKEN_DEADLINE, 0));
+        }
+        self.knocks += 1;
+        net.set_timer(SILENCE, token(TOKEN_PROBE, self.knocks));
+        self.knock(net);
+    }
+
+    /// See whether the coordinator and the origin are back.
+    fn knock(&mut self, net: &mut dyn Net) {
+        let Some(cut) = self.cut_off.as_mut() else { return };
+        // The last knock may have gone into a connection that is dead. A new
+        // one gets through as soon as the link is back.
+        if std::mem::replace(&mut cut.unanswered, true) {
+            net.reset(self.cfg.coordinator);
+        }
+        let origin_out = cut.origin_out;
+        let hello = if self.cfg.peer_sharing { Message::Join } else { Message::GetHead };
+        net.send(self.cfg.coordinator, hello);
+        if !self.cfg.blocks_elsewhere {
+            if origin_out {
+                net.reset(self.cfg.origin);
+            }
+            // The smallest question it answers.
+            net.send(self.cfg.origin, Message::Check { names: Vec::new() });
+        }
+        net.set_timer(RETRY_AFTER, token(TOKEN_KNOCK, self.knocks));
+    }
+
+    /// The coordinator has been heard from again: tell it everything it may
+    /// have missed or forgotten, and ask it what is still open.
+    fn back(&mut self, net: &mut dyn Net) {
+        self.cut_off = None;
+        self.report.lock().unwrap().cut_off = false;
+        self.origin_down_until = 0;
+        if self.cfg.peer_sharing {
+            self.announce_all(net);
+            self.look_up(net, true);
+        } else {
+            // (Its welcome tells the others.)
+            self.check_due = true;
+        }
+        self.pull_head(net);
+        self.watch_origin(net);
+    }
+
+    /// `from` has sent a message: it can be reached.
+    fn heard(&mut self, from: NodeId, net: &mut dyn Net) {
+        if from == self.cfg.coordinator {
+            self.coordinator_heard = net.now();
+            self.kept.clear();
+            if self.cut_off.is_some() {
+                self.back(net);
+            }
+        } else if from == self.cfg.origin {
+            self.origin_heard = net.now();
+            // (If its blocks lie elsewhere, that may have been elsewhere.)
+            if let Some(cut) = self.cut_off.as_mut().filter(|_| !self.cfg.blocks_elsewhere) {
+                cut.origin_out = false;
+                self.origin_down_until = 0;
+            }
+        } else if from != self.me {
+            if self.quiet.remove(&from) {
+                self.avoid.remove(&from);
+            }
+            self.peers.insert(from);
+            self.heard_at.insert(from, net.now());
+            if self.in_touch.insert(from) {
+                self.show_in_touch();
+                if self.cut_off.is_some() {
+                    // Perhaps this one has what the others do not.
+                    for w in self.wants.values_mut().filter(|w| w.state == WantState::Ready) {
+                        w.asked_around = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `neighbour` did not answer: it is not waited for again until it is
+    /// heard from.
+    fn not_answering(&mut self, neighbour: NodeId, net: &mut dyn Net) {
+        self.quiet.insert(neighbour);
+        self.peers.remove(&neighbour);
+        self.in_touch.remove(&neighbour);
+        self.show_in_touch();
+        net.reset(neighbour);
+        // What it has been asked for is lost with the connection.
+        self.abandon_all(neighbour, net);
+    }
+
+    /// `peer` will not answer any of the requests in flight to it.
+    fn abandon_all(&mut self, peer: NodeId, net: &mut dyn Net) {
+        for w in self.wants.values_mut() {
+            w.source_gone |= w.state == WantState::Asked(peer) || w.candidates.contains(&peer);
+        }
+        let asked: Vec<Hash> =
+            self.wants.iter().filter(|(_, w)| w.state == WantState::Asked(peer)).map(|(name, _)| *name).collect();
+        for name in asked {
+            self.abandon(name, peer, net);
+            if let Some(w) = self.wants.get_mut(&name) {
+                w.failed.remove(&peer); // it was not refused
+            }
+        }
+    }
+
+    fn show_in_touch(&self) {
+        self.report.lock().unwrap().in_touch = self.in_touch.len();
+    }
+
+    /// Would this blob have to come from the origin itself? (Not if it can
+    /// be had where the origin's blocks lie.)
+    fn needs_origin(&self, w: &Want) -> bool {
+        !(self.cfg.blocks_elsewhere && w.size.is_some())
+    }
+
+    /// Is there a point in asking the origin for this blob now?
+    fn can_ask_origin(&self, w: &Want) -> bool {
+        self.cut_off.is_none_or(|cut| !cut.origin_out || !self.needs_origin(w))
+    }
+
+    /// The origin cannot be reached. Requests to it are lost: they go to
+    /// other clients where there are any, and back to the origin once it has
+    /// had time to return.
+    fn origin_gone(&mut self, net: &mut dyn Net) {
+        self.origin_down_until = net.now() + RETRY_AFTER;
+        if let Some(cut) = &mut self.cut_off {
+            cut.origin_out = true;
+        }
+        let origin = self.cfg.origin;
+        let asked: Vec<(Hash, u64)> = self
+            .wants
+            .iter()
+            .filter(|(_, w)| w.state == WantState::Asked(origin))
+            // One being read elsewhere is still on its way.
+            .filter(|(_, w)| self.needs_origin(w) || w.if_idle)
+            .map(|(name, w)| (*name, w.asked_own))
+            .collect();
+        for (name, own) in asked {
+            self.release(origin, own);
+            if let Some(w) = self.wants.get_mut(&name) {
+                w.if_idle = false;
+                w.deadline = 0;
+                w.state = if w.looked_up { WantState::Ready } else { WantState::LookupSent };
+            }
+        }
+        net.set_timer(RETRY_AFTER, token(TOKEN_PUMP, 0));
+    }
+
+    /// A moment after the coordinator was lost: who else has not answered?
+    fn take_stock(&mut self, net: &mut dyn Net) {
+        let Some(cut) = self.cut_off else { return };
+        if !cut.origin_out && self.origin_heard <= cut.noticed && !self.cfg.blocks_elsewhere {
+            self.origin_silent(net);
+        }
+        let away: Vec<NodeId> = self.neighbours.difference(&self.in_touch).copied().collect();
+        for neighbour in away {
+            self.not_answering(neighbour, net);
+        }
+    }
+
+    /// The origin has not answered in time.
+    fn origin_silent(&mut self, net: &mut dyn Net) {
+        net.reset(self.cfg.origin);
+        self.origin_gone(net);
+    }
+
+    /// Say hello to neighbours, and compare heads with them: to up to
+    /// `quiet` that have not been heard from, and to `others`.
+    fn greet(&mut self, quiet: usize, others: usize, net: &mut dyn Net) {
+        if !self.cfg.peer_sharing {
+            return;
+        }
+        let (mut here, mut away): (Vec<NodeId>, Vec<NodeId>) =
+            self.neighbours.union(&self.peers).filter(|n| **n != self.me).partition(|n| self.in_touch.contains(n));
+        self.rng.shuffle(&mut here);
+        self.rng.shuffle(&mut away);
+        here.truncate(others.min(MOST_ASKED));
+        away.truncate(quiet.min(MOST_ASKED));
+        for neighbour in here.into_iter().chain(away) {
+            if self.quiet.contains(&neighbour) {
+                net.reset(neighbour);
+            }
+            for head in self.signed_head.into_iter().chain(self.ready_if_older()) {
+                net.send(neighbour, Message::HeadAnnounce { head });
+            }
+            net.send(neighbour, Message::GetHead);
+        }
+    }
+
+    /// Another client has shown the head `signed`.
+    fn compare_heads(&mut self, from: NodeId, signed: SignedHead, net: &mut dyn Net) {
+        let theirs = signed.claimed().version;
+        self.observe_head(signed, Some(from), Via::Gossip, net);
+        if !self.carries_on() {
+            return;
+        }
+        // An older one than the newest known may still be of use: one whose
+        // catalog can be had, if that of the newest cannot.
+        let of_use = |ready: &Ready| ready.head.version < theirs;
+        if self.cut_off.is_some()
+            && self.ready.as_ref().is_none_or(of_use)
+            && self.newer.iter().all(|(head, _)| head.version != theirs)
+        {
+            if let Ok(head) = signed.verify(&self.cfg.coordinator_key) {
+                self.note_head(head, signed);
+                self.get_ready();
+            }
+        }
+        if let Some(mine) = self.signed_head.filter(|mine| mine.claimed().version > theirs) {
+            net.send(from, Message::HeadAnnounce { head: mine });
+        }
+    }
+
+    /// Ask the neighbours who has the blobs `names`. Each answers for
+    /// itself. The first to say yes is enough to go on; the others count as
+    /// further sources. Whoever has not answered after [`SILENCE`] is not
+    /// waited for again until it is heard from.
+    fn ask_around(&mut self, names: Vec<Hash>, net: &mut dyn Net) {
+        if names.is_empty() {
+            return;
+        }
+        let now = net.now();
+        self.avoid.retain(|_, until| *until > now);
+        // (One that does not share has nobody to ask.)
+        let known = self.neighbours.union(&self.peers).copied().filter(|n| *n != self.me && self.cfg.peer_sharing);
+        let (mut quiet, mut here): (Vec<NodeId>, Vec<NodeId>) = known
+            .filter(|n| self.quiet.contains(n) || !self.avoid.contains_key(n))
+            .partition(|n| self.quiet.contains(n));
+        self.rng.shuffle(&mut here);
+        self.rng.shuffle(&mut quiet);
+        here.truncate(MOST_ASKED);
+        quiet.truncate(QUIET_ASKED);
+        self.stat(|s| s.asked_around += 1);
+        for part in names.chunks(chorusdb_net::protocol::MAX_NAMES) {
+            for name in part {
+                for round in &mut self.rounds {
+                    round.names.remove(name);
+                }
+                if let Some(w) = self.wants.get_mut(name) {
+                    w.asked_around = true;
+                    w.asking_around = true;
+                    w.source_gone = false;
+                    w.denied.clear();
+                    w.looked_up = false;
+                    w.lookup_at = now;
+                    if !matches!(w.state, WantState::Asked(_)) {
+                        w.state = WantState::LookupSent;
+                    }
+                }
+            }
+            for neighbour in here.iter().chain(&quiet) {
+                net.send(*neighbour, Message::WhoHas { names: part.to_vec() });
+            }
+            let round = Round {
+                question: part.to_vec(),
+                names: part.iter().copied().collect(),
+                waiting: here.iter().copied().collect(),
+                again: BTreeSet::new(),
+                asked_at: now,
+            };
+            if round.waiting.is_empty() {
+                self.end_round(round);
+                continue;
+            }
+            self.rounds.push(round);
+            if !self.around_timer {
+                self.around_timer = true;
+                net.set_timer(SILENCE, token(TOKEN_AROUND, 0));
+            }
+        }
+    }
+
+    /// Every neighbour asked has answered or been given up on.
+    fn end_round(&mut self, round: Round) {
+        for name in round.names {
+            // (After a return of the coordinator, that is asked instead.)
+            let Some(w) = self.wants.get_mut(&name).filter(|w| w.asking_around) else { continue };
+            w.asking_around = false;
+            w.looked_up = true;
+            if w.state == WantState::LookupSent {
+                w.state = WantState::Ready;
+            }
+        }
+    }
+
+    fn end_finished_rounds(&mut self) {
+        let (finished, going): (Vec<Round>, Vec<Round>) =
+            std::mem::take(&mut self.rounds).into_iter().partition(|round| round.waiting.is_empty());
+        self.rounds = going;
+        for round in finished {
+            self.end_round(round);
+        }
+    }
+
+    /// A neighbour has said which of the blobs asked about it has.
+    fn on_neighbours_word(&mut self, from: NodeId, entries: Vec<chorusdb_net::HolderEntry>) {
+        let Some(asked) = entries.first().map(|e| (e.name, entries.len())) else { return };
+        let trusted = !self.avoid.contains_key(&from);
+        for e in entries {
+            let Some(w) = self.wants.get_mut(&e.name) else { continue };
+            // Only for itself: who else has it, it has not been asked.
+            if !e.holders.contains(&from) {
+                w.denied.insert(from);
+            } else if trusted
+                && !w.failed.contains(&from)
+                && w.state != WantState::Asked(from)
+                && !w.candidates.contains(&from)
+            {
+                // (The others are still listened to: this one may fail.)
+                w.candidates.push(from);
+                w.replicas += 1;
+                w.looked_up = true;
+                if w.state == WantState::LookupSent {
+                    w.state = WantState::Ready;
+                }
+            }
+        }
+        // (An answer names the same blobs as the question.)
+        for round in self.rounds.iter_mut().filter(|r| (r.question[0], r.question.len()) == asked) {
+            round.waiting.remove(&from);
+        }
+        self.end_finished_rounds();
+    }
+
+    fn expire_rounds(&mut self, net: &mut dyn Net) {
+        let now = net.now();
+        let mut silent = BTreeSet::new();
+        let mut next = Micros::MAX;
+        for round in &mut self.rounds {
+            let elapsed = now.saturating_sub(round.asked_at);
+            if elapsed >= SILENCE {
+                silent.append(&mut round.waiting);
+            } else {
+                next = next.min(SILENCE - elapsed);
+            }
+        }
+        for neighbour in silent {
+            // One that is sending a block has its hands full.
+            if self.active_from(neighbour) == 0 {
+                self.not_answering(neighbour, net);
+            }
+        }
+        self.end_finished_rounds();
+        self.around_timer = !self.rounds.is_empty();
+        if self.around_timer {
+            net.set_timer(next, token(TOKEN_AROUND, 0));
+        }
+    }
+
+    /// While this client is cut off: ask around for blobs that have no
+    /// source left, and give up on those nobody has.
+    fn settle(&mut self, net: &mut dyn Net) {
+        let sourceless = |w: &Want| {
+            w.state == WantState::Ready && !w.asking_around && w.candidates.is_empty() && w.fetchers.is_empty()
+        };
+        let now = net.now();
+        if self.cfg.peer_sharing {
+            for w in self.wants.values_mut().filter(|w| sourceless(w) && w.asked_around) {
+                let outdated = w.source_gone || now.saturating_sub(w.lookup_at) >= ANSWERS_AGE;
+                if outdated && w.asked_again < MOST_AGAIN {
+                    w.asked_again += 1;
+                    w.asked_around = false;
+                }
+            }
+            let unasked = self.wants.iter().filter(|(_, w)| sourceless(w) && !w.asked_around);
+            let names = unasked.map(|(name, _)| *name).collect();
+            self.ask_around(names, net);
+        }
+        let Some(cut) = self.cut_off else { return };
+        let given_up: Vec<Hash> = self
+            .wants
+            .iter()
+            .filter(|(_, w)| sourceless(w) && !self.can_ask_origin(w))
+            .map(|(name, _)| *name)
+            .collect();
+        if given_up.is_empty() {
+            return;
+        }
+        if now < cut.grace_until {
+            // One timer is enough for each time the coordinator is lost.
+            if std::mem::replace(&mut self.grace_timer, self.knocks) != self.knocks {
+                net.set_timer(cut.grace_until - now, token(TOKEN_PUMP, 0));
+            }
+            return;
+        }
+        for name in given_up {
+            self.lost(name, net);
+        }
+    }
+
+    /// Fetch the catalog of the newest head: at once if this client is cut
+    /// off, for it may lose its neighbours too, and else in a moment.
+    fn get_ready_soon(&mut self, net: &mut dyn Net) {
+        if self.cut_off.is_some() {
+            self.get_ready();
+        } else if self.cfg.check_every > 0 && !self.ready_due {
+            self.ready_due = true;
+            net.set_timer(READY_AFTER, token(TOKEN_READY, 0));
+        }
+    }
+
+    /// While cut off, the catalogs of older heads will do as well: nobody in
+    /// reach may have the newest.
+    fn get_ready(&mut self) {
+        self.hold_ready();
+        let from = if self.cut_off.is_some() { 0 } else { self.newer.len().saturating_sub(1) };
+        for i in from..self.newer.len() {
+            self.want(self.newer[i].0.manifest, Kind::Chunk, None);
+        }
+    }
+
+    /// `signed` is the genuine `head`, and may be the newest whose catalog
+    /// this client gets to hold. It is not if this client has gone by a
+    /// newer one, in this run or in the one before.
+    fn note_head(&mut self, head: Head, signed: SignedHead) {
+        let version = head.version;
+        if self.ready.as_ref().is_some_and(|ready| version <= ready.head.version)
+            || self.floor.is_some_and(|floor| version < floor.claimed().version)
+            || self.newer.iter().any(|(head, _)| head.version == version)
+        {
+            return;
+        }
+        self.newer.push((head, signed));
+        self.newer.sort_unstable_by_key(|(head, _)| head.version);
+        if self.newer.len() > MOST_NEWER {
+            self.newer.remove(0);
+        }
+        self.hold_ready();
+    }
+
+    /// Of the newer heads whose catalog is held, the newest is the one to go
+    /// by from now on. Its catalog is kept from being evicted, in place of
+    /// the last one's.
+    fn hold_ready(&mut self) {
+        while let Some(i) = self.newer.iter().rposition(|(head, _)| self.cache.contains(&head.manifest)) {
+            let (head, signed) = self.newer[i];
+            // (If the store has lost it, it is not listed again.)
+            let Some(catalog) = self.cache.load(&head.manifest) else { continue };
+            self.newer.drain(..=i);
+            self.floor = None;
+            // One that would fill the cache has to take its chances.
+            let pinned = catalog.len() as u64 <= self.cache.budget() / 4 && self.cache.pin(&head.manifest);
+            if let Some(last) = self.ready.replace(Ready { signed, head, pinned }).filter(|last| last.pinned) {
+                self.cache.unpin(&last.head.manifest);
+            }
+            self.known_changed();
+        }
+    }
+
+    /// The signed head this client answers with while it is cut off, if that
+    /// is not the newest it knows of.
+    fn ready_if_older(&self) -> Option<SignedHead> {
+        self.ready.as_ref().map(|ready| ready.signed).filter(|signed| Some(*signed) != self.signed_head)
+    }
+
+    fn known_changed(&mut self) {
+        let goes_by = self.ready.as_ref().map(|ready| ready.signed).or(self.floor);
+        let mut known: Vec<SignedHead> = goes_by.into_iter().collect();
+        for signed in self.kept.iter().copied().chain(self.signed_head) {
+            if !known.contains(&signed) {
+                known.push(signed);
+            }
+        }
+        if let Some(on_known) = self.on_known.as_mut() {
+            on_known(&known);
+        }
+        self.report.lock().unwrap().known = known;
+    }
+
+    /// Stay ready: ask for the newest head if the coordinator has not said
+    /// for a while which that is, and see that its catalog is held.
+    fn check(&mut self, net: &mut dyn Net) {
+        net.set_timer(self.cfg.check_every, token(TOKEN_CHECK, 0));
+        if self.cut_off.is_none() {
+            if net.now().saturating_sub(self.head_heard) >= self.cfg.check_every / 2 {
+                self.check_due = true;
+                self.pull_head(net);
+            }
+            self.get_ready();
+        }
+    }
+
     // ---------------------------------------------------------------- serve
+
+    /// Another client asks which of these blobs this one has.
+    fn on_who_has(&self, from: NodeId, names: Vec<Hash>, net: &mut dyn Net) {
+        let entries = names
+            .into_iter()
+            .map(|name| {
+                let held = self.cache.contains(&name);
+                let holders = if held { vec![self.me] } else { Vec::new() };
+                chorusdb_net::HolderEntry { name, replicas: u32::from(held), holders }
+            })
+            .collect();
+        net.send(from, Message::Holders { entries });
+    }
 
     fn on_get(&mut self, from: NodeId, name: Hash, net: &mut dyn Net) {
         if from != self.cfg.origin && from != self.cfg.coordinator {
@@ -2126,11 +3262,18 @@ impl Node for Client {
         let (kind, arg) = (tok & 0xFF, tok >> 8);
         match kind {
             TOKEN_START => {
-                if self.cfg.peer_sharing {
+                if self.starts_cut_off && self.carries_on() {
+                    self.lose_coordinator(net.now(), false, net);
+                } else if self.cfg.peer_sharing {
                     net.send(self.cfg.coordinator, Message::Join);
+                    self.join_sent = Some(net.now());
+                    self.watch_coordinator(net);
                     if !self.cache.is_empty() {
                         self.announce_all(net);
                     }
+                }
+                if self.carries_on() && self.cfg.check_every > 0 {
+                    net.set_timer(self.cfg.check_every, token(TOKEN_CHECK, 0));
                 }
                 self.schedule_step(net);
             }
@@ -2157,6 +3300,20 @@ impl Node for Client {
                 self.rejoin_due = false;
                 self.rejoin(net);
             }
+            TOKEN_SILENCE => self.check_silence(net),
+            TOKEN_ORIGIN => self.check_origin(net),
+            TOKEN_AROUND => self.expire_rounds(net),
+            TOKEN_KNOCK if arg == self.knocks && self.cut_off.is_some() => {
+                self.knock(net);
+                self.greet(GREET_QUIET, GREET_OTHERS, net);
+                self.get_ready();
+            }
+            TOKEN_PROBE if arg == self.knocks => self.take_stock(net),
+            TOKEN_CHECK => self.check(net),
+            TOKEN_READY => {
+                self.ready_due = false;
+                self.get_ready();
+            }
             // Nothing to do here: every timer ends by starting what can start.
             TOKEN_PUMP => {}
             _ => {}
@@ -2167,8 +3324,19 @@ impl Node for Client {
     }
 
     fn on_message(&mut self, from: NodeId, msg: Message, net: &mut dyn Net) {
+        let serving = from == self.cfg.coordinator || from == self.cfg.origin;
+        if self.carries_on() {
+            if from == self.me {
+                return; // an address of an earlier run of this very program
+            }
+            self.heard(from, net);
+        }
         match msg {
-            Message::Welcome { head, peers } => {
+            Message::Welcome { head, peers } if from == self.cfg.coordinator => {
+                self.join_sent = None;
+                if peers.contains(&self.me) && self.cfg.peer_sharing {
+                    self.announce_all(net);
+                }
                 self.peers.extend(peers.into_iter().filter(|p| *p != self.me));
                 self.observe_head(head, None, Via::Join, net);
             }
@@ -2181,8 +3349,23 @@ impl Node for Client {
             Message::HeadAnnounce { head } => {
                 self.peers.insert(from);
                 self.stat(|s| s.gossip_received += 1);
-                self.observe_head(head, Some(from), Via::Gossip, net);
+                if serving {
+                    self.observe_head(head, Some(from), Via::Gossip, net);
+                } else {
+                    self.compare_heads(from, head, net);
+                }
             }
+            Message::HeadIs { head } if !serving && self.carries_on() => self.compare_heads(from, head, net),
+            Message::GetHead if !serving && self.carries_on() => {
+                if let Some(head) = self.signed_head {
+                    net.send(from, Message::HeadIs { head });
+                }
+                if let Some(head) = self.ready_if_older().filter(|_| self.cut_off.is_some()) {
+                    net.send(from, Message::HeadAnnounce { head });
+                }
+            }
+            Message::WhoHas { names } if !serving && self.carries_on() => self.on_who_has(from, names, net),
+            Message::Holders { entries } if !serving && self.carries_on() => self.on_neighbours_word(from, entries),
             Message::Holders { entries } if from == self.cfg.coordinator => self.on_holders(entries, net.now()),
             Message::Sources { entries } if from == self.cfg.coordinator => self.on_sources(entries, net.now()),
             // A client answers both forms alike: only the origin has a rule
@@ -2227,8 +3410,8 @@ impl Node for Client {
         let Ok(request) = request.downcast::<Local>() else { return };
         match *request {
             Local::Need { blobs, reply } => self.local_need(blobs, reply, net),
-            Local::Head { fresh: false, reply } => reply(self.head),
-            Local::Head { fresh: true, reply } => {
+            Local::Head { fresh, reply } if !fresh || self.cut_off.is_some() => reply(self.newest(net.now())),
+            Local::Head { reply, .. } => {
                 self.head_waiters.push_back(reply);
                 self.pull_head(net);
             }
@@ -2236,12 +3419,44 @@ impl Node for Client {
                 self.keep(blob, net);
                 reply(());
             }
+            Local::Used(name) => {
+                if self.cache.pin(&name) {
+                    self.cache.unpin(&name);
+                }
+            }
+            Local::Neighbours(ids) => {
+                let serving = [self.cfg.origin, self.cfg.coordinator, self.me];
+                let new: BTreeSet<NodeId> = ids.into_iter().filter(|id| !serving.contains(id)).collect();
+                for gone in self.neighbours.difference(&new).filter(|id| !self.in_touch.contains(id)) {
+                    // It has another id by now, or has been away for long.
+                    self.peers.remove(gone);
+                    self.heard_at.remove(gone);
+                    for round in &mut self.rounds {
+                        round.waiting.remove(gone);
+                    }
+                }
+                self.neighbours = new;
+                self.end_finished_rounds();
+                self.quiet.retain(|id| self.neighbours.contains(id));
+                if self.cut_off.is_some() {
+                    self.greet(GREET_QUIET, 0, net);
+                }
+            }
         }
         self.pump_fetch(net);
     }
 
     fn on_unreachable(&mut self, peer: NodeId, net: &mut dyn Net) {
         if peer == self.cfg.coordinator {
+            if self.carries_on() {
+                match &mut self.cut_off {
+                    // It refused, so the next knock will not go into a
+                    // connection that is dead.
+                    Some(cut) => cut.unanswered = false,
+                    None => self.lose_coordinator(net.now(), false, net),
+                }
+                return self.pump_fetch(net);
+            }
             // Nothing stands in for it. Try again in a while.
             if self.head_pull.take().is_some() {
                 self.head_epoch += 1;
@@ -2253,38 +3468,50 @@ impl Node for Client {
             return;
         }
         if peer == self.cfg.origin {
-            // Requests to it are lost: they go to other clients where there
-            // are any, and back to the origin once it has had time to return.
-            let now = net.now();
-            self.origin_down_until = now + RETRY_AFTER;
-            let asked: Vec<(Hash, u64)> = self
-                .wants
-                .iter()
-                .filter(|(_, w)| w.state == WantState::Asked(peer))
-                .map(|(name, w)| (*name, w.asked_own))
-                .collect();
-            for (name, own) in asked {
-                self.release(peer, own);
-                if let Some(w) = self.wants.get_mut(&name) {
-                    w.if_idle = false;
-                    w.state = if w.looked_up { WantState::Ready } else { WantState::LookupSent };
+            self.origin_gone(net);
+            return self.pump_fetch(net);
+        }
+        // While the coordinator is out, a neighbour that was here a moment ago
+        // is worth another question: perhaps only the connection has ended.
+        // One that refuses is not there.
+        let was_here = self.in_touch.remove(&peer) && self.cut_off.is_some();
+        self.abandon_all(peer, net);
+        self.give_up_on(peer, net.now());
+        if was_here {
+            self.avoid.remove(&peer);
+        } else {
+            self.peers.remove(&peer);
+        }
+        if self.carries_on() {
+            self.show_in_touch();
+            if !was_here {
+                self.quiet.insert(peer);
+            }
+            // If it was here, the question or its answer may be lost with the
+            // connection: it is asked once more.
+            for round in self.rounds.iter_mut().filter(|round| round.waiting.contains(&peer)) {
+                if was_here && round.again.insert(peer) {
+                    net.send(peer, Message::WhoHas { names: round.question.clone() });
+                } else {
+                    round.waiting.remove(&peer);
                 }
             }
-            net.set_timer(RETRY_AFTER, token(TOKEN_PUMP, 0));
-            self.pump_fetch(net);
-            return;
+            self.end_finished_rounds();
         }
-        self.peers.remove(&peer);
-        self.held.retain(|_, waiting| {
-            waiting.retain(|p| *p != peer);
-            !waiting.is_empty()
-        });
-        self.give_up_on(peer, net.now());
-        let asked: Vec<Hash> =
-            self.wants.iter().filter(|(_, w)| w.state == WantState::Asked(peer)).map(|(name, _)| *name).collect();
-        for name in asked {
-            self.abandon(name, peer, net);
-        }
+        // What it waits for here it still gets. That one message to it was
+        // lost may be old news, and its request may have come since. If this
+        // client forgot about that, the other would wait for it in vain.
         self.pump_fetch(net);
+    }
+
+    fn on_progress(&mut self, peer: NodeId, net: &mut dyn Net) {
+        if peer == self.cfg.origin {
+            self.origin_heard = net.now();
+        } else if peer == self.cfg.coordinator {
+            self.coordinator_heard = net.now();
+        } else {
+            self.heard(peer, net);
+        }
+        self.more_time(peer, net);
     }
 }

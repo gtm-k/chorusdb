@@ -33,6 +33,7 @@
 pub mod disk;
 pub mod hand;
 pub mod http;
+pub mod kept;
 pub mod listing;
 pub mod local;
 pub mod node;

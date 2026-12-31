@@ -74,7 +74,7 @@ use chorusdb_net::protocol::MAX_BLOB;
 
 use crate::listing::{self, S3Ask};
 use crate::publish::{cut_stream, BLOCK_SIZE};
-use crate::reader::{File, ReadError, Reader};
+use crate::reader::{Current, File, ReadError, Reader};
 use crate::web::escaped;
 use crate::{hex32, parse_hex32};
 
@@ -416,31 +416,65 @@ impl Reply<'_> {
 fn status_of(e: &ReadError) -> &'static str {
     match e {
         ReadError::NodeGone => "504 Gateway Timeout",
-        ReadError::NoVersion | ReadError::Unavailable(_) => "503 Service Unavailable",
+        ReadError::NoVersion | ReadError::Unavailable(_) | ReadError::CutOff(_) | ReadError::MainOut { .. } => {
+            "503 Service Unavailable"
+        }
         ReadError::Damaged(_) | ReadError::Io(_) => "500 Internal Server Error",
         ReadError::OutOfRange => "416 Range Not Satisfiable",
     }
 }
 
-/// Which file a request is for and its path in the version asked for (none
-/// if it was asked for by its hash), or the answer to give instead.
-fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(Option<&'a str>, File), (&'static str, String)> {
-    let fail = |e: ReadError| (status_of(&e), format!("{e}\n"));
-    let not_found = |what: &str| ("404 Not Found", format!("{what}\n"));
+/// The header line that goes with an answer from the newest version. It says
+/// so if the main system could not be asked whether there is a newer one.
+fn said_of(current: &Current) -> String {
+    match current.confirmed {
+        true => String::new(),
+        false => format!("Chorusdb-Unconfirmed: {}\r\n", current.head.version),
+    }
+}
+
+/// Which file a request is for.
+struct Asked<'a> {
+    /// Its path in the version asked for. None if it was asked for by its
+    /// hash.
+    path: Option<&'a str>,
+    file: File,
+    /// Header lines that say more about the answer.
+    said: String,
+}
+
+/// What is answered instead of a file.
+struct Refusal {
+    status: &'static str,
+    /// Header lines that say more about the answer.
+    said: String,
+    why: String,
+}
+
+/// Which file a request is for, or the answer to give instead.
+fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<Asked<'a>, Refusal> {
+    let refusal = |status, why: &str| Refusal { status, said: String::new(), why: format!("{why}\n") };
+    let fail = |e: ReadError| refusal(status_of(&e), &e.to_string());
+    let not_found = |what: &str| refusal("404 Not Found", what);
+    let other_tag = |what: &str| refusal("412 Precondition Failed", what);
     let asked = req.if_match.as_deref().map(tags_in);
 
     if let Some(rest) = path.strip_prefix("/latest/") {
-        let file = if let Some(Ok(tags)) = &asked {
-            ctx.reader
-                .file_matching(rest, tags)
-                .map_err(fail)?
-                .ok_or_else(|| ("412 Precondition Failed", "no file at this path with that tag\n".to_string()))?
+        let (file, current, otherwise) = if let Some(Ok(tags)) = &asked {
+            let (file, current) = ctx.reader.file_matching(rest, tags).map_err(fail)?;
+            (file, current, other_tag("no file at this path with that tag"))
         } else {
-            let head = ctx.reader.head(true).map_err(fail)?;
-            let catalog = ctx.reader.catalog(head.manifest).map_err(fail)?;
-            ctx.reader.file_at(&catalog, rest).map_err(fail)?.ok_or_else(|| not_found("no such file"))?
+            let current = ctx.reader.current().map_err(fail)?;
+            let catalog = ctx.reader.catalog(current.head.manifest).map_err(fail)?;
+            let file = ctx.reader.file_at(&catalog, rest).map_err(fail)?;
+            (file, Some(current), not_found("no such file"))
         };
-        return Ok((Some(rest), file));
+        // (A newer version may have the file.)
+        let said = current.as_ref().map(said_of).unwrap_or_default();
+        return match file {
+            Some(file) => Ok(Asked { path: Some(rest), file, said }),
+            None => Err(Refusal { said, ..otherwise }),
+        };
     }
     if let Some(rest) = path.strip_prefix("/file/") {
         let hash = rest.split_once('/').map_or(rest, |(hash, _)| hash);
@@ -451,10 +485,8 @@ fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(Option<&'
             e => fail(e),
         })?;
         return match asked {
-            Some(Ok(tags)) if !tags.contains(&tag) => {
-                Err(("412 Precondition Failed", "the file with this hash has another tag\n".to_string()))
-            }
-            _ => Ok((None, file)),
+            Some(Ok(tags)) if !tags.contains(&tag) => Err(other_tag("the file with this hash has another tag")),
+            _ => Ok(Asked { path: None, file, said: String::new() }),
         };
     }
     if let Some(rest) = path.strip_prefix("/v/") {
@@ -465,16 +497,17 @@ fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(Option<&'
         let file = ctx.reader.file_at(&catalog, rest).map_err(fail)?.ok_or_else(|| not_found("no such file"))?;
         if let Some(Ok(tags)) = &asked {
             if !tags.contains(&file.tag) {
-                return Err(("412 Precondition Failed", "the file at this version has another tag\n".to_string()));
+                return Err(other_tag("the file at this version has another tag"));
             }
         }
-        return Ok((Some(rest), file));
+        return Ok(Asked { path: Some(rest), file, said: String::new() });
     }
     Err(not_found("try /latest/<path>, /v/<version>/<path> or /file/<hash>/<name>"))
 }
 
-/// A list of files, worded: its kind and its text.
-type Listed = Result<(&'static str, String), (&'static str, String)>;
+/// A list of files, worded: its kind, header lines that say more, and its
+/// text.
+type Listed = Result<(&'static str, String, String), (&'static str, String)>;
 
 /// The answer to a request for a list of files. `None` if the request is
 /// for a file (or for nothing this door has).
@@ -509,9 +542,13 @@ fn list(path: &str, query: &str, ctx: &Context) -> Option<Listed> {
         }
     };
     let fail = |e: ReadError| (status_of(&e), format!("{e}\n"));
+    let mut said = String::new();
     let found = match version {
         Some(n) => ctx.reader.catalog_of(n).map(|c| c.map(|c| (n, c))),
-        None => ctx.reader.head(true).and_then(|h| Ok(Some((h.version, ctx.reader.catalog(h.manifest)?)))),
+        None => ctx.reader.current().and_then(|current| {
+            said = said_of(&current);
+            Ok(Some((current.head.version, ctx.reader.catalog(current.head.manifest)?)))
+        }),
     };
     let found = match found {
         Ok(f) => f,
@@ -523,10 +560,10 @@ fn list(path: &str, query: &str, ctx: &Context) -> Option<Listed> {
             // say, no files: an empty list, as S3 gives for an empty prefix.
             let (n, files) = found.as_ref().map_or((0, &[][..]), |(n, c)| (*n, c.files()));
             let lead = if bucket == "v" { format!("{n}/") } else { String::new() };
-            Ok(("application/xml", listing::s3_answer(bucket, &lead, files, &ask)))
+            Ok(("application/xml", said, listing::s3_answer(bucket, &lead, files, &ask)))
         }
         (None, Some((_, catalog))) => {
-            Ok(("text/tab-separated-values; charset=utf-8", listing::plain_answer(catalog.files(), &folder)))
+            Ok(("text/tab-separated-values; charset=utf-8", said, listing::plain_answer(catalog.files(), &folder)))
         }
         (None, None) => Err(("404 Not Found", format!("{UNKNOWN_VERSION}\n"))),
     })
@@ -558,8 +595,11 @@ fn respond(req: &Request, out: &mut dyn Write, ctx: &Context) -> io::Result<bool
         return Ok(keep);
     }
     if path == "/version" {
-        match ctx.reader.head(true) {
-            Ok(head) => reply.text("200 OK", "Cache-Control: no-store\r\n", &format!("{}\n", head.version))?,
+        match ctx.reader.current() {
+            Ok(current) => {
+                let extra = format!("Cache-Control: no-store\r\n{}", said_of(&current));
+                reply.text("200 OK", &extra, &format!("{}\n", current.head.version))?
+            }
             Err(e) => return refused(&mut reply, status_of(&e), "", &format!("{e}\n")),
         }
         return Ok(keep);
@@ -573,20 +613,20 @@ fn respond(req: &Request, out: &mut dyn Write, ctx: &Context) -> io::Result<bool
         return Ok(keep);
     }
     match list(&path, query, ctx) {
-        Some(Ok((kind, body))) => {
-            reply.whole("200 OK", kind, "", &body)?;
+        Some(Ok((kind, said, body))) => {
+            reply.whole("200 OK", kind, &said, &body)?;
             return Ok(keep);
         }
         Some(Err((status, body))) => return refused(&mut reply, status, "", &body),
         None => {}
     }
-    let (path, file) = match resolve(&path, req, ctx) {
+    let Asked { path, file, said } = match resolve(&path, req, ctx) {
         Ok(f) => f,
-        Err((status, body)) => return refused(&mut reply, status, "", &body),
+        Err(Refusal { status, said, why }) => return refused(&mut reply, status, &said, &why),
     };
     let tag = tag_text(&file.tag);
     let len = file.list.len();
-    let common = format!("Accept-Ranges: bytes\r\nETag: {tag}\r\n");
+    let common = format!("Accept-Ranges: bytes\r\nETag: {tag}\r\n{said}");
     if let Some(value) = &req.if_none_match {
         if tags_in(value).map_or(true, |tags| tags.contains(&file.tag)) {
             reply.text("304 Not Modified", &common, "")?;

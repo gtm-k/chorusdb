@@ -80,7 +80,7 @@ pub fn send(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     let mut input = BufReader::new(stream);
     let mut line = String::new();
-    input.read_line(&mut line).unwrap();
+    input.read_line(&mut line).unwrap_or_else(|e| panic!("no answer to {method} {target}: {e}"));
     let status: u16 = line.split(' ').nth(1).unwrap().parse().unwrap();
     let mut headers = Vec::new();
     loop {
