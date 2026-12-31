@@ -1024,16 +1024,17 @@ fn files_left_at_a_web_address_are_indexed_and_read_through_nodes() {
     assert_eq!(status(first.http(), "bytes fetched from that address (counted with the origin's above)"), total);
     assert!(status(first.http(), "bytes fetched from the origin") > total, "the lists come from the origin");
 
-    // The second node takes most of its blocks from the first, not from
-    // the web address.
+    // The second node can read them from the first. (How much it takes from
+    // which of the two depends on who is faster. So that it does not depend
+    // on that here, the address answers nobody meanwhile.)
     let before = web.sent();
+    *web.opens.lock().unwrap() = Some("nobody has this key".into());
     let second = node(&serving, None);
     assert_serves(second.http(), "/v/2/", &files);
-    let from_nodes = status(second.http(), "bytes fetched from other nodes");
-    assert!(from_nodes >= 4 * MIB as u64, "only {from_nodes} bytes came from the other node");
-    let from_web = web.sent() - before;
-    assert!(from_web <= total - 4 * MIB as u64, "the web address sent {from_web} bytes again");
-    assert_eq!(status(second.http(), "bytes fetched from that address (counted with the origin's above)"), from_web);
+    *web.opens.lock().unwrap() = None;
+    assert!(status(second.http(), "bytes fetched from other nodes") >= total);
+    assert_eq!(web.sent(), before);
+    assert_eq!(status(second.http(), "bytes fetched from that address (counted with the origin's above)"), 0);
     let range = format!("bytes={}-{}", MIB - 10, 2 * MIB + 10);
     let part = http(second.http(), "GET", "/latest/sales/big.parquet", &[("Range", &range)]);
     assert_eq!(part.status, 206);
@@ -1170,8 +1171,7 @@ fn a_private_bucket_is_read_by_machines_that_have_a_key_and_no_key_leaves_them()
     let (ok, said) = run_with(&index_signed, &[("AWS_ACCESS_KEY_ID", "another"), by_env[1]]);
     assert!(!ok && said.contains("does not know this machine's key") && !said.contains("Name the files"), "{said}");
 
-    // With the right key the files are indexed and read, and the second
-    // node takes most of them from the first.
+    // With the right key the files are indexed and read.
     let (ok, said) = run_with(&index_signed, &by_env);
     assert!(ok && said.contains("indexed as version 2"), "{said}");
     let keys = Folder::new("sp-private-keys", &[]);
@@ -1185,10 +1185,15 @@ fn a_private_bucket_is_read_by_machines_that_have_a_key_and_no_key_leaves_them()
     let first = Program::start_with(&node_signed, &by_file);
     assert!(first.fact("signing in with the key from").contains(path(&key_file)), "{:?}", first.facts);
     assert_serves(first.http(), "/latest/", &files);
-    let second = Program::start_with(&node_signed, &by_env);
+    // A node to which the bucket gives nothing, because it does not know its
+    // key, reads them all the same: from the first node.
+    let sent = web.sent();
+    let second = Program::start_with(&node_signed, &[("AWS_ACCESS_KEY_ID", "third-key"), by_env[1]]);
     assert_eq!(second.fact("signing in with the key from"), "the environment");
     assert_serves(second.http(), "/latest/", &files);
-    assert!(status(second.http(), "bytes fetched from other nodes") >= 4 * MIB as u64);
+    let total: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert!(status(second.http(), "bytes fetched from other nodes") >= total as u64);
+    assert_eq!(web.sent(), sent);
 
     // The bucket's owner takes the key back. A node keeps what it has and
     // says why it cannot read on; a new key put in the file is used by the
