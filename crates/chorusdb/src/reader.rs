@@ -252,6 +252,11 @@ impl Reader {
         self.ask(|reply| Local::Keep { blob, reply })
     }
 
+    /// Does the node hold all of these blobs at this moment?
+    pub fn holds(&self, names: Vec<Hash>) -> Result<bool, ReadError> {
+        self.ask(|reply| Local::Holds { names, reply })
+    }
+
     /// Wait, at most for `within`, until the coordinator has taken in all
     /// the node has told it up to now, so that whoever asks it from then on
     /// is told of every blob kept before this call. Returns whether it has.

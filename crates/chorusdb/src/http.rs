@@ -777,13 +777,22 @@ fn keep(what: Brought, length: u64, input: &mut dyn Read, ctx: &Context) -> Resu
         (Ok(list), None) if list.len() == length => list,
         _ => return Err(cut_short()),
     };
+    let blocks = list.blocks().to_vec();
     let list = VerifiedBlob::seal(list.encode().into());
+    let parts: Vec<Hash> = blocks.into_iter().chain([list.name()]).collect();
     let address = format!("/file/{}/{}", hex32(list.name().as_bytes()), escaped(&name, b"-._~/"));
     ctx.reader.keep(list).map_err(fail)?;
     if !ctx.reader.told_everyone(TOLD_WITHIN) {
         let why = "the coordinator does not answer, so other nodes cannot learn that this node has the file. It is \
                    kept here; hand it over again when the coordinator is back";
         return Err(("504 Gateway Timeout", format!("{why}\n")));
+    }
+    // What readers here are using stays, and what was just taken in has to
+    // make room if that is too much for both.
+    if !ctx.reader.holds(parts).map_err(fail)? {
+        let why = "this node has no room for the file at the moment, because others are being read here. Hand it over \
+                   again in a while, or start the node with a larger --cache-mb";
+        return Err(("503 Service Unavailable", format!("{why}\n")));
     }
     ctx.stats.files_taken.fetch_add(1, Ordering::Relaxed);
     ctx.stats.bytes_taken.fetch_add(length, Ordering::Relaxed);

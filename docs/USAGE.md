@@ -628,7 +628,9 @@ What you should know:
   each other who has the file (section 3, "When the main system cannot be
   reached").
 - **Up to half of what the node may keep** in one command (`--cache-mb`,
-  1024 unless said otherwise: 512 MiB).
+  1024 unless said otherwise: 512 MiB). If there is no room even for that
+  at the moment, because much else is being read from the node, it says so
+  (`503`) and gives no address. Hand the file over again a little later.
 - **Files, and nothing from a store.** The folder of `chorusdb serve` holds
   the swarm's key. What lies in it is refused, also through a link.
 - **From this machine only.** A node takes files from programs that run

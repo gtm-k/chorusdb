@@ -256,6 +256,13 @@ pub enum Local {
         /// word of it.
         reply: Reply<()>,
     },
+    /// Does this client hold every one of these blobs now?
+    Holds {
+        /// Their names.
+        names: Vec<Hash>,
+        /// Called with the answer.
+        reply: Reply<bool>,
+    },
     /// This blob, if it is held, has just been of use (what it says is kept
     /// by whoever read it, so it is not read here again).
     Used(Hash),
@@ -3419,6 +3426,7 @@ impl Node for Client {
                 self.keep(blob, net);
                 reply(());
             }
+            Local::Holds { names, reply } => reply(names.iter().all(|name| self.cache.contains(name))),
             Local::Used(name) => {
                 if self.cache.pin(&name) {
                     self.cache.unpin(&name);

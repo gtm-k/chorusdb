@@ -779,6 +779,8 @@ struct Web {
     opens: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The head of every request so far.
     heads: std::sync::Arc<std::sync::Mutex<String>>,
+    /// Whoever asks for bytes from here on in a file is kept waiting.
+    stuck_from: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
 }
 
 impl Web {
@@ -796,15 +798,15 @@ impl Web {
         let held = files.iter().map(|(key, bytes)| (key.to_string(), bytes.clone())).collect();
         let files = std::sync::Arc::new(std::sync::Mutex::new(held));
         let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (opens, heads) = (std::sync::Arc::default(), std::sync::Arc::default());
+        let (opens, heads, stuck_from) = Default::default();
         let (shared, count) = (files.clone(), sent.clone());
-        let web = Web { addr, files, sent, opens, heads };
-        let (opens, heads) = (web.opens.clone(), web.heads.clone());
+        let web = Web { addr, files, sent, opens, heads, stuck_from };
+        let (opens, heads, stuck_from) = (web.opens.clone(), web.heads.clone(), web.stuck_from.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let (shared, count) = (shared.clone(), count.clone());
-                let (opens, heads) = (opens.clone(), heads.clone());
+                let (opens, heads, stuck_from) = (opens.clone(), heads.clone(), stuck_from.clone());
                 let stream: Box<dyn Duplex> = match &tls {
                     Some(how) => {
                         let session = rustls::ServerConnection::new(how.clone()).unwrap();
@@ -849,6 +851,10 @@ impl Web {
                             Web::list(&shared.lock().unwrap(), path, query)
                         } else {
                             thread::sleep(Duration::from_millis(40));
+                            let from = range.map_or(0, |(a, _)| a);
+                            while stuck_from.lock().unwrap().is_some_and(|stuck| from >= stuck) {
+                                thread::sleep(Duration::from_millis(5));
+                            }
                             let key = Web::unescape(path.strip_prefix("/lake/").unwrap_or("\n"));
                             let file = shared.lock().unwrap().get(&key).cloned();
                             match (file, range) {
@@ -1676,6 +1682,52 @@ fn a_main_system_that_comes_back_elsewhere_or_without_its_list_of_nodes_is_found
     let _serving = serve(Some(&data.0), &store.0, &after);
     wait_for("the main system to be found", || latest(&node) == 200);
     assert_serves(node.http(), "/latest/", &files);
+}
+
+/// A swarm whose files stay in a bucket: the bucket, its serving side and
+/// two nodes with a cache. `big.bin` is indexed.
+fn beside_a_bucket(name: &str, big: &[u8], more: &[&str]) -> (Web, [Folder; 3], Program, [Program; 2]) {
+    let web = Web::start(&[("tables/big.bin", big.to_vec())]);
+    let folders = ["store", "one", "two"].map(|part| Folder::new(&format!("sp-{name}-{part}"), &[]));
+    fs::write(folders[0].0.join("writers"), format!("{}  the tests\n", test_writer().1)).unwrap();
+    let source = format!("http://{}/lake/tables", web.addr);
+    let args = ["serve", "--store", path(&folders[0].0), "--listen", "127.0.0.1:0", "--source", &source];
+    let serving = Program::start(&[&args[..], more].concat());
+    let (ok, said) = chorusdb(&serving, &["index", "big.bin"]);
+    assert!(ok, "{said}");
+    let nodes = [1, 2].map(|i| node(&serving, Some(&folders[i].0)));
+    (web, folders, serving, nodes)
+}
+
+#[test]
+fn a_file_is_not_said_to_be_taken_if_there_was_no_room_for_it() {
+    const FROM_THERE: &str = "bytes fetched from that address (counted with the origin's above)";
+    let big = content(113, 2 * MIB);
+    let (web, _folders, serving, _nodes) = beside_a_bucket("room", &big, &[]);
+    let args = ["node", "--join", serving.fact("join"), "--key", serving.fact("key"), "--http", "127.0.0.1:0"];
+    let near = Program::start(&[&args[..], &["--cache-mb", "1"]].concat());
+    // Somebody reads across two blocks. The node has the first, which is all
+    // it has room for, and waits for the second.
+    *web.stuck_from.lock().unwrap() = Some(MIB);
+    let range = format!("bytes={}-{}", MIB - 5, MIB + 5);
+    thread::scope(|scope| {
+        let read = scope.spawn(|| http(near.http(), "GET", "/v/2/big.bin", &[("Range", &range)]));
+        wait_for("the first block", || status(near.http(), FROM_THERE) == MIB as u64);
+        let said = put(near.http(), "/hand/small.txt", b"abc");
+        if said.status == 201 {
+            let answer = http(near.http(), "GET", words(&said).trim_end(), &[]);
+            *web.stuck_from.lock().unwrap() = None;
+            panic!("it is said to be taken, but reading it gives {}", answer.status);
+        }
+        *web.stuck_from.lock().unwrap() = None;
+        assert!(said.status == 503 && words(&said).contains("again"), "{} {}", said.status, words(&said));
+        assert!(read.join().unwrap().body == big[MIB - 5..=MIB + 5]);
+    });
+    assert_eq!(status(near.http(), "files handed over on this machine"), 0);
+    // Now there is room.
+    let said = put(near.http(), "/hand/small.txt", b"abc");
+    assert_eq!(said.status, 201, "{}", words(&said));
+    assert_eq!(http(near.http(), "GET", words(&said).trim_end(), &[]).body, b"abc");
 }
 
 /// A member of the swarm that lies: it shows version notices nobody signed

@@ -1310,6 +1310,10 @@ node there. (`chorusdb::http` takes them, `chorusdb::hand` sends them.)
 - **Whether the node is of the right swarm is asked on each connection,**
   before anything else is sent on it (`GET /hand`). A publish can last long
   enough for another node to be started in the first one's place.
+- **"Taken" means that all of it is there.** What readers are using cannot
+  be evicted, so a file that was just taken in may have to go at once. When
+  the coordinator has answered (see below), the node checks that it still
+  has the list and every block. If not, the answer is 503.
 - **What is refused:** anything but a regular file, and anything whose real
   place is in a store's folder, since the swarm's key lies there. The
   program and the Python helper apply the same rule before they send.
