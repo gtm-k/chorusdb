@@ -26,6 +26,17 @@
 //! here is told with [`Node::on_unreachable`]: messages on their way then
 //! may be lost, and it is for the node to ask again.
 //!
+//! A link that goes dead without a word (a robot drives out of range, a
+//! cable is pulled) breaks no connection. The node notices that nothing is
+//! answered and says so ([`Net::reset`]): the next message goes out on a new
+//! connection. The node at the other end sees a second connection from the
+//! same node while the first is still open, takes the first for dead, and
+//! with it the one it has been answering on.
+//!
+//! Before a node that cannot reach the registry sends its first message on
+//! a connection, it says where it listens itself ([`Book::introduce`]), or
+//! the other could not answer.
+//!
 //! ## What it does not do
 //!
 //! The sender id in the hello is taken on trust (every node is cooperative
@@ -44,7 +55,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::protocol::MAX_BLOB;
-use crate::registry::{Book, Fixed, Registry, REGISTRY_MAGIC};
+use crate::registry::{self, Book, Fixed, Registry, REGISTRY_MAGIC};
 use crate::{LocalRequest, Message, Micros, Net, Node, NodeId, Work};
 
 const HELLO_MAGIC: &[u8; 4] = b"SWT1";
@@ -57,10 +68,29 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// After a failed connection, how long before the next attempt. Messages
 /// for that node in between are dropped.
 const RECONNECT_AFTER: Duration = Duration::from_millis(500);
-/// The node is told at most this often that one peer cannot be reached.
+/// The node is told at most this often that one peer cannot be reached. (And
+/// it is told so late at most that a message to that peer was lost.)
 const TELL_EVERY: Duration = Duration::from_secs(1);
 /// Check for a departed peer when no more frames arrive for its writer.
 const CHECK_IDLE_AFTER: Duration = Duration::from_secs(1);
+/// How often a reader that hears nothing looks whether its connection has
+/// been replaced by a newer one.
+const CHECK_REPLACED_AFTER: Duration = Duration::from_secs(10);
+/// A node that closed one connection and opened another may be seen to do
+/// it in the other order. This much later both have been seen.
+const CLOSING: Duration = Duration::from_millis(200);
+/// How often at most a node whose address is not known is made to say it.
+const ASK_WHERE_EVERY: Duration = Duration::from_secs(2);
+/// An outgoing connection older than this is taken for dead with the
+/// incoming one that was replaced. A newer one was opened since.
+const FRESH: Duration = Duration::from_secs(2);
+/// A connection that opened this recently is not given up because nothing
+/// has been heard from the peer yet. Over a slow link it takes about six
+/// round trips until an answer is there: this node says where it listens,
+/// sends its message, and the peer does the same the other way.
+const YOUNG: Duration = Duration::from_secs(15);
+/// While a long message is coming in, the node is told this often.
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
 /// Message and byte counts of one node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,8 +180,14 @@ enum Event {
     Message(NodeId, Message),
     Local(LocalRequest),
     Unreachable(NodeId),
-    /// A disconnected writer has processed this many frames and is idle.
-    Retire(NodeId, u64),
+    /// The peer has opened a new connection while the last one still seemed
+    /// to be open: whatever was on its way on that one is lost.
+    Replaced(NodeId),
+    /// Part of a long message from this peer has arrived.
+    Progress(NodeId),
+    /// A disconnected writer (its peer, its serial number) has processed this
+    /// many frames and is idle.
+    Retire(NodeId, u64, u64),
     Stop,
 }
 
@@ -208,19 +244,28 @@ fn start_at(node: Box<dyn Node>, setup: Setup, started: Instant) -> io::Result<E
     let (queue, events) = mpsc::channel();
 
     let (listener, registry) = (setup.listener, setup.registry);
-    let (q, flag, count) = (queue.clone(), stop.clone(), counters.clone());
-    let acceptor = thread::spawn(move || accept_loop(listener, q, flag, count, registry));
+    let common = Arc::new(Common {
+        queue: queue.clone(),
+        counters: counters.clone(),
+        registry,
+        book: setup.book,
+        latest: Mutex::default(),
+        serial: AtomicU64::new(0),
+        lines: Mutex::default(),
+    });
+    let (flag, shared) = (stop.clone(), common.clone());
+    let acceptor = thread::spawn(move || accept_loop(listener, shared, flag));
 
     let net = TcpNet {
         shaper: setup.link.map(|link| Arc::new(Shaper { link, free_at: Mutex::new(Instant::now()) })),
         me: setup.id,
         started,
-        book: setup.book,
-        own_queue: queue.clone(),
+        common,
         outgoing: HashMap::new(),
+        writers: 0,
+        ending: Vec::new(),
         timers: BinaryHeap::new(),
         timer_seq: 0,
-        counters: counters.clone(),
     };
     let node_thread = thread::spawn(move || node_loop(node, net, events));
     Ok(Endpoint { addr, queue, node_thread: Some(node_thread), acceptor: Some(acceptor), counters, stop })
@@ -362,13 +407,82 @@ impl TcpCluster {
     }
 }
 
-fn accept_loop(
-    listener: TcpListener,
+/// What the threads that read and write a node's connections share.
+struct Common {
+    /// The node's own queue.
     queue: Sender<Event>,
-    stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     registry: Option<Arc<Registry>>,
-) {
+    book: Arc<dyn Book>,
+    /// The connection each node opened last to this one, while it is open,
+    /// and its serial number.
+    latest: Mutex<HashMap<NodeId, (u64, Weak<TcpStream>)>>,
+    serial: AtomicU64,
+    /// Which writer has the connection to an address. A node that was started
+    /// again is known under two ids for a moment. It must not get two
+    /// connections: it would take the second to mean that the first is dead.
+    lines: Mutex<HashMap<SocketAddr, (NodeId, Weak<Cut>)>>,
+}
+
+impl Common {
+    /// A connection from `from` has opened. Returns its serial number.
+    ///
+    /// Ensures: if the last connection from `from` stays open beside it, the
+    /// node has been told that it was replaced, before anything that comes
+    /// in on the new one.
+    fn opened(&self, from: NodeId, stream: &Arc<TcpStream>) -> u64 {
+        let mine = self.serial.fetch_add(1, Ordering::Relaxed);
+        let since = Instant::now();
+        loop {
+            let mut latest = self.latest.lock().unwrap();
+            if !latest.contains_key(&from) || since.elapsed() >= CLOSING {
+                if latest.insert(from, (mine, Arc::downgrade(stream))).is_some() {
+                    let _ = self.queue.send(Event::Replaced(from));
+                }
+                return mine;
+            }
+            drop(latest);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn replaced(&self, from: NodeId, mine: u64) -> bool {
+        self.latest.lock().unwrap().get(&from).is_some_and(|(latest, _)| *latest != mine)
+    }
+
+    /// The connection `mine` from `from` has ended. The node is told, unless
+    /// there is a newer one.
+    fn ended(&self, from: NodeId, mine: u64) {
+        let mut latest = self.latest.lock().unwrap();
+        if latest.get(&from).is_none_or(|(latest, _)| *latest == mine) {
+            latest.remove(&from);
+            let _ = self.queue.send(Event::Unreachable(from));
+        }
+    }
+
+    /// There is no address for `node`. If it has a connection to this one,
+    /// close that: it will open another, and say where it listens
+    /// ([`Book::introduce`]). Returns whether there was one.
+    fn ask_where(&self, node: NodeId) -> bool {
+        let stream = self.latest.lock().unwrap().get(&node).and_then(|(_, stream)| stream.upgrade());
+        stream.is_some_and(|stream| stream.shutdown(Shutdown::Both).is_ok())
+    }
+
+    /// The writer that ends with `cut` has a connection to `addr`, where `to`
+    /// is said to listen. If one for another id had one, that is closed.
+    fn connected(&self, addr: SocketAddr, to: NodeId, cut: &Arc<Cut>) {
+        let before = {
+            let mut lines = self.lines.lock().unwrap();
+            lines.retain(|_, (_, cut)| cut.strong_count() > 0);
+            lines.insert(addr, (to, Arc::downgrade(cut)))
+        };
+        if let Some(other) = before.filter(|(id, _)| *id != to).and_then(|(_, cut)| cut.upgrade()) {
+            other.hang_up();
+        }
+    }
+}
+
+fn accept_loop(listener: TcpListener, common: Arc<Common>, stop: Arc<AtomicBool>) {
     // Keep a way to wake blocked readers at shutdown without holding any
     // sockets open when the last batch of readers has finished.
     let mut readers: Vec<(JoinHandle<()>, Weak<TcpStream>)> = Vec::new();
@@ -383,10 +497,10 @@ fn accept_loop(
         readers.retain(|(thread, _)| !thread.is_finished());
         let stream = Arc::new(stream);
         let handle = Arc::downgrade(&stream);
-        let (queue, counters, registry) = (queue.clone(), counters.clone(), registry.clone());
+        let common = common.clone();
         let thread = thread::spawn(move || {
-            if read_loop(&stream, &queue, &counters, registry.as_deref()).is_err() {
-                counters.bad_connections.fetch_add(1, Ordering::Relaxed);
+            if read_loop(&stream, &common).is_err() {
+                common.counters.bad_connections.fetch_add(1, Ordering::Relaxed);
             }
         });
         readers.push((thread, handle));
@@ -403,12 +517,8 @@ fn accept_loop(
 
 /// Serve one incoming connection until the peer closes it.
 /// Returns an error for anything other than a clean close between frames.
-fn read_loop(
-    mut stream: &TcpStream,
-    queue: &Sender<Event>,
-    counters: &Counters,
-    registry: Option<&Registry>,
-) -> io::Result<()> {
+fn read_loop(shared: &Arc<TcpStream>, common: &Common) -> io::Result<()> {
+    let mut stream: &TcpStream = shared;
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
     let mut magic = [0u8; 4];
     match stream.read(&mut magic[..1])? {
@@ -416,9 +526,9 @@ fn read_loop(
         _ => stream.read_exact(&mut magic[1..])?,
     }
     if &magic == REGISTRY_MAGIC {
-        return match registry {
+        return match &common.registry {
             Some(registry) => registry.answer(stream),
-            None => Err(bad("no registry here")),
+            None => registry::hear(stream, common.book.as_ref()),
         };
     }
     if &magic != HELLO_MAGIC {
@@ -427,31 +537,78 @@ fn read_loop(
     let mut from = [0u8; 4];
     stream.read_exact(&mut from)?;
     let from = NodeId::from_le_bytes(from);
-    let result = read_frames(stream, from, queue, counters);
-    // However it ended, that node's connection to this one is gone.
-    let _ = queue.send(Event::Unreachable(from));
+    let serial = common.opened(from, shared);
+    common.book.meet(from);
+    let result = Frames { stream, from, serial, common, told: Instant::now() }.read_all();
+    // However it ended, that connection is gone.
+    common.ended(from, serial);
     result
 }
 
-fn read_frames(mut stream: &TcpStream, from: NodeId, queue: &Sender<Event>, counters: &Counters) -> io::Result<()> {
-    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
-    loop {
-        let mut len = [0u8; 4];
-        match stream.read(&mut len[..1])? {
-            0 => return Ok(()),
-            _ => stream.read_exact(&mut len[1..])?,
+/// The frames of one incoming connection.
+struct Frames<'a> {
+    stream: &'a TcpStream,
+    from: NodeId,
+    serial: u64,
+    common: &'a Common,
+    /// When the node was last told that a long message is coming in.
+    told: Instant,
+}
+
+impl Frames<'_> {
+    /// Fill `buf`. Returns false if the connection ended before its first
+    /// byte, or was replaced by a newer one.
+    fn fill(&mut self, buf: &mut [u8]) -> io::Result<bool> {
+        let mut have = 0;
+        while have < buf.len() {
+            let upto = buf.len().min(have + (64 << 10));
+            match self.stream.read(&mut buf[have..upto]) {
+                Ok(0) if have == 0 => return Ok(false),
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => have += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Nothing for a while. That is no fault, unless the peer has
+                // long moved on to another connection.
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if self.common.replaced(self.from, self.serial) {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if have < buf.len() && self.told.elapsed() >= PROGRESS_EVERY {
+                self.told = Instant::now();
+                let _ = self.common.queue.send(Event::Progress(self.from));
+            }
         }
-        let len = u32::from_le_bytes(len) as usize;
-        if len > MAX_FRAME {
-            return Err(bad("frame too large"));
-        }
-        let mut payload = vec![0u8; len];
-        stream.read_exact(&mut payload)?;
-        let msg = Message::decode(&payload).map_err(|_| bad("message does not decode"))?;
-        counters.recv_msgs.fetch_add(1, Ordering::Relaxed);
-        counters.recv_bytes.fetch_add(4 + len as u64, Ordering::Relaxed);
-        if queue.send(Event::Message(from, msg)).is_err() {
-            return Ok(()); // the node has stopped
+        Ok(true)
+    }
+
+    fn read_all(mut self) -> io::Result<()> {
+        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+        self.stream.set_read_timeout(Some(CHECK_REPLACED_AFTER))?;
+        loop {
+            let mut len = [0u8; 4];
+            if !self.fill(&mut len)? {
+                return Ok(());
+            }
+            let len = u32::from_le_bytes(len) as usize;
+            if len > MAX_FRAME {
+                return Err(bad("frame too large"));
+            }
+            let mut payload = vec![0u8; len];
+            if !self.fill(&mut payload)? {
+                let replaced = self.common.replaced(self.from, self.serial);
+                return if replaced { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) };
+            }
+            let msg = Message::decode(&payload).map_err(|_| bad("message does not decode"))?;
+            let counters = &self.common.counters;
+            counters.recv_msgs.fetch_add(1, Ordering::Relaxed);
+            counters.recv_bytes.fetch_add(4 + len as u64, Ordering::Relaxed);
+            if self.common.queue.send(Event::Message(self.from, msg)).is_err() {
+                return Ok(()); // the node has stopped
+            }
         }
     }
 }
@@ -473,23 +630,77 @@ fn still_open(stream: &mut TcpStream) -> bool {
 struct Writer {
     me: NodeId,
     to: NodeId,
-    book: Arc<dyn Book>,
-    counters: Arc<Counters>,
+    /// Tells this writer from earlier ones to the same node.
+    serial: u64,
+    common: Arc<Common>,
     shaper: Option<Arc<Shaper>>,
-    /// The node's own queue, to tell it when `to` cannot be reached.
-    own_queue: Sender<Event>,
+    cut: Arc<Cut>,
+}
+
+/// A way to end a writer at once, whatever it is waiting for.
+#[derive(Default)]
+struct Cut {
+    done: AtomicBool,
+    /// The connection that is open, and since when.
+    stream: Mutex<Option<(TcpStream, Instant)>>,
+}
+
+impl Cut {
+    /// Ensures: the writer sends no frame it has not begun to send, and
+    /// ends as soon as a connection it is just opening has opened or failed.
+    fn now(&self) {
+        let stream = self.stream.lock().unwrap();
+        self.done.store(true, Ordering::SeqCst);
+        if let Some((stream, _)) = stream.as_ref() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    /// Close the connection. The writer finds out, and tells the node.
+    fn hang_up(&self) {
+        if let Some((stream, _)) = self.stream.lock().unwrap().as_ref() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Has a connection been open for so long that an answer would have
+    /// come by now? (One that is only being opened fails by itself.)
+    fn had_time(&self) -> bool {
+        self.stream.lock().unwrap().as_ref().is_some_and(|(_, since)| since.elapsed() >= YOUNG)
+    }
 }
 
 impl Writer {
-    fn connect(&self) -> Option<TcpStream> {
-        let addr = self.book.lookup(self.to)?;
+    /// `closed`: the node there closed the last connection, perhaps because
+    /// it does not know where this one listens.
+    fn connect(&self, closed: bool, asked: &mut Option<Instant>) -> Option<TcpStream> {
+        let book = &self.common.book;
+        let Some(addr) = book.lookup(self.to) else {
+            if asked.is_none_or(|at| at.elapsed() >= ASK_WHERE_EVERY) && self.common.ask_where(self.to) {
+                *asked = Some(Instant::now());
+            }
+            return None;
+        };
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
             // Perhaps it listens somewhere else now.
-            self.book.forget(self.to);
+            book.forget(self.to);
             return None;
         };
         stream.set_nodelay(true).ok()?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok()?;
+        self.common.connected(addr, self.to, &self.cut);
+        book.introduce(addr, closed);
+        {
+            let mut held = self.cut.stream.lock().unwrap();
+            if self.cut.is_done() {
+                return None;
+            }
+            *held = Some((stream.try_clone().ok()?, Instant::now()));
+        }
         let mut hello = HELLO_MAGIC.to_vec();
         hello.extend_from_slice(&self.me.to_le_bytes());
         stream.write_all(&hello).ok()?;
@@ -501,31 +712,41 @@ impl Writer {
         let mut stream: Option<TcpStream> = None;
         let mut no_connect_before: Option<Instant> = None;
         let mut told: Option<Instant> = None;
-        let mut tell = |queue: &Sender<Event>| {
-            if told.is_none_or(|at| at.elapsed() >= TELL_EVERY) {
-                told = Some(Instant::now());
-                let _ = queue.send(Event::Unreachable(self.to));
-            }
-        };
+        // Frames have been lost that the node has not been told of yet.
+        let mut lost = false;
+        // The last connection was closed at the other end.
+        let mut closed = false;
+        let mut asked_where: Option<Instant> = None;
         let mut received = 0;
         loop {
-            let (queued, frame) = match frames.recv_timeout(CHECK_IDLE_AFTER) {
+            let tell_in = told.map_or(Duration::ZERO, |at| TELL_EVERY.saturating_sub(at.elapsed()));
+            if lost && tell_in.is_zero() && !self.cut.is_done() {
+                (told, lost) = (Some(Instant::now()), false);
+                let _ = self.common.queue.send(Event::Unreachable(self.to));
+            }
+            let (queued, frame) = match frames.recv_timeout(if lost { tell_in } else { CHECK_IDLE_AFTER }) {
                 Ok(frame) => frame,
                 Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) if lost => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     if stream.as_mut().is_some_and(still_open) {
                         continue;
                     }
                     if stream.take().is_some() {
-                        tell(&self.own_queue);
+                        self.cut.stream.lock().unwrap().take();
+                        (lost, closed) = (true, true);
+                        continue;
                     }
                     // Only the node may close this queue. A new frame could
                     // arrive between the timeout and the retirement request.
-                    let _ = self.own_queue.send(Event::Retire(self.to, received));
+                    let _ = self.common.queue.send(Event::Retire(self.to, self.serial, received));
                     let Ok(frame) = frames.recv() else { break };
                     frame
                 }
             };
+            if self.cut.is_done() {
+                break;
+            }
             received += 1;
             if let Some(shaper) = &self.shaper {
                 shaper.wait(queued, frame.len());
@@ -537,19 +758,21 @@ impl Writer {
                 } else {
                     // Earlier frames may not have arrived either.
                     stream = None;
-                    tell(&self.own_queue);
+                    self.cut.stream.lock().unwrap().take();
+                    (lost, closed) = (true, true);
                 }
             }
             if !sent && no_connect_before.is_none_or(|at| Instant::now() >= at) {
-                stream = self.connect().filter(|mut s| s.write_all(&frame).is_ok());
+                stream = self.connect(closed, &mut asked_where).filter(|mut s| s.write_all(&frame).is_ok());
                 sent = stream.is_some();
+                closed &= !sent;
                 no_connect_before = (!sent).then(|| Instant::now() + RECONNECT_AFTER);
             }
             if sent {
-                self.counters.sent_bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
+                self.common.counters.sent_bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
             } else {
-                self.counters.send_failures.fetch_add(1, Ordering::Relaxed);
-                tell(&self.own_queue);
+                self.common.counters.send_failures.fetch_add(1, Ordering::Relaxed);
+                lost = true;
             }
         }
     }
@@ -558,7 +781,10 @@ impl Writer {
 struct Outgoing {
     queue: Sender<(Instant, Vec<u8>)>,
     thread: JoinHandle<()>,
+    serial: u64,
     queued: u64,
+    since: Instant,
+    cut: Arc<Cut>,
 }
 
 impl Outgoing {
@@ -571,14 +797,16 @@ impl Outgoing {
 struct TcpNet {
     me: NodeId,
     started: Instant,
-    book: Arc<dyn Book>,
-    own_queue: Sender<Event>,
+    common: Arc<Common>,
     outgoing: HashMap<NodeId, Outgoing>,
+    /// Writers started so far.
+    writers: u64,
+    /// Writers told to end that may not have ended yet.
+    ending: Vec<JoinHandle<()>>,
     shaper: Option<Arc<Shaper>>,
     /// (when, order set, token), earliest first.
     timers: BinaryHeap<Reverse<(Instant, u64, u64)>>,
     timer_seq: u64,
-    counters: Arc<Counters>,
 }
 
 impl Net for TcpNet {
@@ -591,9 +819,9 @@ impl Net for TcpNet {
     }
 
     fn send(&mut self, to: NodeId, msg: Message) {
-        self.counters.sent_msgs.fetch_add(1, Ordering::Relaxed);
+        self.common.counters.sent_msgs.fetch_add(1, Ordering::Relaxed);
         if to == self.me {
-            let _ = self.own_queue.send(Event::Message(self.me, msg));
+            let _ = self.common.queue.send(Event::Message(self.me, msg));
             return;
         }
         let payload = msg.encode();
@@ -602,20 +830,18 @@ impl Net for TcpNet {
         frame.extend_from_slice(&payload);
         let outgoing = self.outgoing.entry(to).or_insert_with(|| {
             let (tx, rx) = mpsc::channel();
-            let writer = Writer {
-                me: self.me,
-                to,
-                book: self.book.clone(),
-                counters: self.counters.clone(),
-                shaper: self.shaper.clone(),
-                own_queue: self.own_queue.clone(),
-            };
-            Outgoing { queue: tx, thread: thread::spawn(move || writer.run(rx)), queued: 0 }
+            let cut = Arc::new(Cut::default());
+            self.writers += 1;
+            let serial = self.writers;
+            let (common, shaper) = (self.common.clone(), self.shaper.clone());
+            let writer = Writer { me: self.me, to, serial, common, shaper, cut: cut.clone() };
+            let thread = thread::spawn(move || writer.run(rx));
+            Outgoing { queue: tx, thread, serial, queued: 0, since: Instant::now(), cut }
         });
         if outgoing.queue.send((Instant::now(), frame)).is_ok() {
             outgoing.queued += 1;
         } else {
-            self.counters.send_failures.fetch_add(1, Ordering::Relaxed);
+            self.common.counters.send_failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -626,6 +852,25 @@ impl Net for TcpNet {
 
     fn cpu_time(&self, _work: Work) -> Micros {
         0 // the work already took real time
+    }
+
+    fn reset(&mut self, peer: NodeId) {
+        if self.outgoing.get(&peer).is_some_and(|writer| writer.cut.had_time()) {
+            self.hang_up(peer);
+        }
+    }
+}
+
+impl TcpNet {
+    /// Give up the connection to `peer`, with all that waits to be sent.
+    fn hang_up(&mut self, peer: NodeId) {
+        self.ending.retain(|thread| !thread.is_finished());
+        if let Some(writer) = self.outgoing.remove(&peer) {
+            writer.cut.now();
+            drop(writer.queue);
+            self.ending.push(writer.thread);
+            self.common.book.forget(peer);
+        }
     }
 }
 
@@ -662,13 +907,21 @@ fn node_loop(mut node: Box<dyn Node>, mut net: TcpNet, events: Receiver<Event>) 
             Some(Event::Message(from, msg)) => node.on_message(from, msg, &mut net),
             Some(Event::Local(request)) => node.on_local(request, &mut net),
             Some(Event::Unreachable(peer)) => node.on_unreachable(peer, &mut net),
-            Some(Event::Retire(peer, received)) => {
+            Some(Event::Replaced(peer)) => {
+                // Answers would go into the same dead link.
+                if net.outgoing.get(&peer).is_some_and(|w| w.since.elapsed() >= FRESH) {
+                    net.hang_up(peer);
+                }
+                node.on_unreachable(peer, &mut net);
+            }
+            Some(Event::Progress(peer)) => node.on_progress(peer, &mut net),
+            Some(Event::Retire(peer, serial, received)) => {
                 // If another frame was queued, the same writer must handle
                 // it and any following frames in order. Otherwise the
                 // writer is waiting on an empty queue and can exit now.
-                if net.outgoing.get(&peer).is_some_and(|w| w.queued == received) {
+                if net.outgoing.get(&peer).is_some_and(|w| w.serial == serial && w.queued == received) {
                     net.outgoing.remove(&peer).unwrap().close();
-                    net.book.forget(peer);
+                    net.common.book.forget(peer);
                 }
             }
             Some(Event::Stop) => break,
@@ -678,6 +931,9 @@ fn node_loop(mut node: Box<dyn Node>, mut net: TcpNet, events: Receiver<Event>) 
     // Closing the queues ends the writer threads, which closes the sockets.
     for writer in net.outgoing.into_values() {
         writer.close();
+    }
+    for thread in net.ending {
+        let _ = thread.join();
     }
 }
 
@@ -900,8 +1156,10 @@ mod tests {
         let peer = start(Box::new(Echo(Arc::default())), peer).unwrap();
         assert!(peer.door().send(Box::new(0 as NodeId)));
         wait_until(&host_log, "Get from 1");
-        // A retirement request that raced with another send must be ignored.
-        host.queue.send(Event::Retire(1, 0)).unwrap();
+        // A retirement request that raced with another send must be ignored,
+        // and so must one of an earlier writer.
+        host.queue.send(Event::Retire(1, 1, 0)).unwrap();
+        host.queue.send(Event::Retire(1, 0, 1)).unwrap();
         assert_eq!(retired.recv_timeout(CHECK_IDLE_AFTER * 2), Err(RecvTimeoutError::Timeout));
         assert_eq!(peer.shutdown().recv_msgs, 1);
         // No more messages will be sent to this temporary peer.
@@ -1008,5 +1266,152 @@ mod tests {
         }
         a.shutdown();
         again.shutdown();
+    }
+
+    #[test]
+    fn a_node_whose_address_is_not_known_is_made_to_say_it_again() {
+        /// Forgets the first thing it is told. (In a swarm, an outdated
+        /// list of the main system's puts an earlier id in its place.)
+        #[derive(Default)]
+        struct Forgetful(Mutex<Vec<(NodeId, SocketAddr)>>);
+        impl Book for Forgetful {
+            fn lookup(&self, id: NodeId) -> Option<SocketAddr> {
+                self.0.lock().unwrap().iter().skip(1).find(|(known, _)| *known == id).map(|(_, addr)| *addr)
+            }
+            fn told(&self, id: NodeId, addr: SocketAddr) -> bool {
+                self.0.lock().unwrap().push((id, addr));
+                true
+            }
+        }
+        let listener = local_listener();
+        let here = listener.local_addr().unwrap();
+        let setup = Setup { id: 1, listener, book: Arc::new(Forgetful::default()), link: None, registry: None };
+        let first = start(Box::new(Echo(Log::default())), setup).unwrap();
+        let (_, _, log, second) = alone(2, &[(1, here)]);
+        assert!(second.door().send(Box::new(1 as NodeId)));
+        // The answer has nowhere to go. The second hears that something was
+        // lost, asks again, and is answered.
+        wait_until(&log, "1 is gone");
+        assert!(second.door().send(Box::new(1 as NodeId)));
+        wait_until(&log, "Missing from 1");
+        first.shutdown();
+        second.shutdown();
+    }
+
+    #[test]
+    fn every_lost_message_is_reported_even_right_after_another() {
+        let gone = local_listener().local_addr().unwrap();
+        let a = local_listener();
+        let book: Arc<dyn Book> = Arc::new(Fixed(vec![a.local_addr().unwrap(), gone]));
+        let log = Log::default();
+        let setup = Setup { id: 0, listener: a, book, link: None, registry: None };
+        let node = start(Box::new(Echo(log.clone())), setup).unwrap();
+        let reports = || log.lock().unwrap().iter().filter(|line| *line == "1 is gone").count();
+        assert!(node.door().send(Box::new(1 as NodeId)));
+        wait_until(&log, "1 is gone");
+        // Lost as well, within the second in which it is not reported again.
+        assert!(node.door().send(Box::new(1 as NodeId)));
+        let began = Instant::now();
+        while reports() < 2 {
+            assert!(began.elapsed() < Duration::from_secs(10), "the second loss was never reported");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(TELL_EVERY + Duration::from_millis(200));
+        assert_eq!(reports(), 2, "nothing was lost since");
+        node.shutdown();
+    }
+
+    #[test]
+    fn a_node_known_by_two_ids_gets_one_connection_and_no_answer_is_late() {
+        // Node 1 was started again as node 2, at the same address.
+        let (a, b) = (local_listener(), local_listener());
+        let there = b.local_addr().unwrap();
+        let book: Arc<dyn Book> = Arc::new(Fixed(vec![a.local_addr().unwrap(), there, there]));
+        let setup = |id, listener| Setup { id, listener, book: book.clone(), link: None, registry: None };
+        let (a_log, b_log): (Log, Log) = Default::default();
+        let a = start(Box::new(Echo(a_log.clone())), setup(0, a)).unwrap();
+        let b = start(Box::new(Echo(b_log.clone())), setup(2, b)).unwrap();
+        let gets = || b_log.lock().unwrap().iter().filter(|line| *line == "Get from 0").count();
+        assert!(a.door().send(Box::new(1 as NodeId)));
+        wait_until(&b_log, "Get from 0");
+        wait_until(&a_log, "Missing from 2");
+        let began = Instant::now();
+        assert!(a.door().send(Box::new(2 as NodeId)));
+        while gets() < 2 {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(began.elapsed() < CLOSING, "it waited for the first connection to close: {:?}", began.elapsed());
+        // The first one is closed, which node 0 hears about too.
+        wait_until(&a_log, "1 is gone");
+        let traffic = [a.shutdown(), b.shutdown()];
+        assert_eq!(traffic.iter().map(|t| t.bad_connections + t.send_failures).sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn a_connection_that_has_only_just_opened_is_not_given_up() {
+        /// Sends five requests, and does not rely on the connection to have
+        /// survived in between.
+        struct Doubtful(Log);
+        impl Node for Doubtful {
+            fn on_start(&mut self, net: &mut dyn Net) {
+                net.send(1, Message::GetHead);
+                net.set_timer(100_000, 0);
+            }
+            fn on_message(&mut self, _: NodeId, _: Message, _: &mut dyn Net) {}
+            fn on_timer(&mut self, token: u64, net: &mut dyn Net) {
+                net.reset(1);
+                net.send(1, Message::GetHead);
+                if token < 3 {
+                    net.set_timer(100_000, token + 1);
+                }
+            }
+            fn on_unreachable(&mut self, peer: NodeId, _: &mut dyn Net) {
+                self.0.lock().unwrap().push(format!("{peer} is gone"));
+            }
+        }
+        let (a, b) = (local_listener(), local_listener());
+        let book: Arc<dyn Book> = Arc::new(Fixed(vec![a.local_addr().unwrap(), b.local_addr().unwrap()]));
+        let log = Log::default();
+        let setup = Setup { id: 0, listener: a, book, link: None, registry: None };
+        let node = start(Box::new(Doubtful(log.clone())), setup).unwrap();
+        let mut stream = b.accept().unwrap().0;
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut hello = [0u8; 8];
+        stream.read_exact(&mut hello).unwrap();
+        for _ in 0..5 {
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).expect("all of it comes over the first connection");
+            let mut payload = vec![0u8; u32::from_le_bytes(len) as usize];
+            stream.read_exact(&mut payload).unwrap();
+        }
+        node.shutdown();
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// A node that has to do without the registry, on a port of its own.
+    fn alone(chosen: u32, known: &[(NodeId, SocketAddr)]) -> (NodeId, SocketAddr, Log, Endpoint) {
+        let listener = local_listener();
+        let addr = listener.local_addr().unwrap();
+        let nobody = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let (id, book) = crate::registry::Remote::on_its_own(nobody, addr.port(), chosen);
+        let book = book.unless(|| true).remembering(known.iter().map(|(id, addr)| (*id, *addr, 1)));
+        let log: Log = Arc::default();
+        let setup = Setup { id, listener, book: Arc::new(book), link: None, registry: None };
+        (id, addr, log.clone(), start(Box::new(Echo(log)), setup).unwrap())
+    }
+
+    #[test]
+    fn without_a_registry_a_node_says_where_it_is_before_it_asks() {
+        let (a, a_addr, a_log, a_node) = alone(1, &[]);
+        let (b, _, b_log, b_node) = alone(2, &[(a, a_addr)]);
+        let began = Instant::now();
+        assert!(b_node.door().send(Box::new(a)));
+        // The first node had never heard of the second, and answers it.
+        wait_until(&a_log, &format!("Get from {b}"));
+        wait_until(&b_log, &format!("Missing from {a}"));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        let traffic = [a_node.shutdown(), b_node.shutdown()];
+        assert_eq!(traffic.iter().map(|t| t.bad_connections + t.send_failures).sum::<u64>(), 0);
     }
 }
