@@ -1357,7 +1357,10 @@ Why: C16. This is for `chorusdb` (`ClientConfig::deadlines` without
 - A client that has heard no head for five seconds pulls one, every ten
   seconds. One second after a new head it fetches that version's catalog,
   and keeps it from being evicted (unless it would fill more than a quarter
-  of the cache). The file lists and blocks are not fetched ahead.
+  of the cache). The file lists and blocks are not fetched ahead. A catalog
+  that large may be gone when it is needed. So the program names a version
+  the coordinator has not confirmed only once it has the catalog, from its
+  memory, the cache or a neighbour.
 - The program asks the address book for everybody, 1, 2, 4, 8 and 16
   seconds after it joined and then every 30 seconds.
 - Heads and addresses are written to the cache folder (`heads`, `swarm`;
@@ -1572,7 +1575,7 @@ The checks:
   can be put back to an older state. Every read is checked: the right bytes
   or an error, never an older version than before, none called confirmed
   that the main system did not name while the reader waited, none named
-  that cannot be read, and an end in good time. When the failures stop,
+  without its list of files, and an end in good time. When the failures stop,
   everything has to work again. A run follows from one number, so what it
   finds can be repeated. Each test run does 300 of them; 30,000 were run
   for this version.

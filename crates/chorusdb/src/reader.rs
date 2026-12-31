@@ -224,18 +224,21 @@ impl Reader {
         let asked = Instant::now();
         loop {
             let newest = self.newest()?;
+            let mut known = newest.head.filter(|_| newest.held);
             if let Some((head, confirmed)) = newest.to_name(self.keep_reading) {
                 // Named only when its list of files is at hand: should
                 // the main system go now, this version can still be read.
-                if confirmed && self.keep_reading {
-                    match self.catalog(head.manifest) {
-                        Err(ReadError::CutOff(_)) => continue,
-                        other => other?,
-                    };
+                // If it is gone already, the node may have dropped a list
+                // that is large for its cache, and a neighbour have it.
+                let list = if self.keep_reading { self.catalog(head.manifest).map(|_| ()) } else { Ok(()) };
+                match list {
+                    Ok(()) => return Ok(Current { head, confirmed }),
+                    Err(ReadError::CutOff(_)) if confirmed => continue,
+                    Err(ReadError::CutOff(_) | ReadError::Unavailable(_)) if !confirmed => known = None,
+                    Err(e) => return Err(e),
                 }
-                return Ok(Current { head, confirmed });
             }
-            let known = newest.head.filter(|_| newest.held).map(|head| head.version);
+            let known = known.filter(|head| self.has_catalog(head.manifest)).map(|head| head.version);
             match newest {
                 Newest { out: Some(Out { since, settled }), .. } => {
                     // It may be back in a moment, or a neighbour may have the
@@ -297,6 +300,12 @@ impl Reader {
     pub fn told_everyone(&self, within: Duration) -> bool {
         let answer = self.ask_within(within, |reply| Local::Head { fresh: true, reply });
         answer.is_ok_and(|newest| newest.head.is_some() || newest.out.is_some())
+    }
+
+    /// Is the catalog named `name` here, so that nobody has to be asked for
+    /// it?
+    fn has_catalog(&self, name: Hash) -> bool {
+        self.catalogs.lock().unwrap().contains_key(&name) || self.holds(vec![name]).unwrap_or(false)
     }
 
     /// The catalog named `name`.

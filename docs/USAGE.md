@@ -154,6 +154,9 @@ What you should know:
   the other nodes are and where. It does *not* fetch the files
   themselves: a file nobody has read is on the main system only. Read
   what you will need before you leave.
+  With very many files and a small cache, that list may not stay: a node
+  can drop one that is larger than a quarter of `--cache-mb`. It then gets
+  it from a neighbour, or says that it holds no version to read.
 - **Nodes agree on the newest version among themselves.** They greet each
   other every two seconds and show the newest signed version they have
   seen. None goes back to an older one, and none can make one up: it has

@@ -1784,6 +1784,42 @@ fn a_main_system_put_back_to_an_older_state_does_not_confirm_a_newer_version() {
     }
 }
 
+#[test]
+fn a_version_whose_list_of_files_was_dropped_from_the_cache_is_not_named() {
+    // So many files that their list takes more than a quarter of the cache.
+    let files: Vec<(String, Vec<u8>)> = (0..1500).map(|i| (format!("{}/{i}.csv", "x".repeat(200)), vec![7])).collect();
+    let files: Vec<(&str, Vec<u8>)> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.clone())).collect();
+    let data = Folder::new("sp-dropped-data", &files);
+    let store = Folder::new("sp-dropped-store", &[]);
+    let serving = serve(Some(&data.0), &store.0, "127.0.0.1:0");
+    let args = ["node", "--join", serving.fact("join"), "--key", serving.fact("key"), "--http", "127.0.0.1:0"];
+    let start = |more: &[&str]| Program::start(&[&args[..], more].concat());
+    let nodes = [0, 1].map(|_| start(&["--cache-mb", "1", "--keep-reading"]));
+    let plain = start(&["--cache-mb", "1"]);
+    for node in nodes.iter().chain([&plain]) {
+        // It is fetched ahead, and then other things take its place.
+        wait_for("the list of files", || fetched(node.http()) > 300_000);
+        for i in 0..4 {
+            assert_eq!(put(node.http(), &format!("/hand/{i}"), &content(130 + i, MIB / 2)).status, 201);
+        }
+    }
+    let roomy = start(&[]);
+    assert_eq!(http(roomy.http(), "GET", "/version", &[]).status, 200);
+    wait_for("the list of files", || fetched(roomy.http()) > 300_000);
+    serving.kill();
+    // One that still holds it is in reach.
+    let (answer, _) = timed(&nodes[0], "/version");
+    assert_eq!((answer.status, unconfirmed(&answer)), (200, Some("1")), "{}", words(&answer));
+    roomy.kill();
+    let [first, second] = nodes;
+    first.kill();
+    for (node, path) in [(&second, "/version"), (&second, "/latest/nothing"), (&plain, "/version")] {
+        let (answer, _) = timed(node, path);
+        assert_eq!(answer.status, 503, "{path}: {}", words(&answer));
+        assert!(!words(&answer).contains("can still be read"), "{path}: {}", words(&answer));
+    }
+}
+
 /// A swarm whose files stay in a bucket: the bucket, its serving side and
 /// two nodes with a cache. `big.bin` is indexed.
 fn beside_a_bucket(name: &str, big: &[u8], more: &[&str]) -> (Web, [Folder; 3], Program, [Program; 2]) {

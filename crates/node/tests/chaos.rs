@@ -119,8 +119,9 @@ enum What {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
     Head,
-    /// A confirmed version is only named once its catalog is held.
-    HeldFirst(Head),
+    /// A node that keeps reading only names a version (confirmed or not)
+    /// once it has its catalog.
+    HeldFirst(Head, bool),
     Catalog(Head),
     List,
     Blocks,
@@ -129,6 +130,8 @@ enum Stage {
 struct Read {
     what: What,
     stage: Stage,
+    /// What the node last said of the newest version.
+    newest: Option<Newest>,
     started: Micros,
     /// The newest version this machine had answered with when it started.
     answered_then: Head,
@@ -368,6 +371,10 @@ struct World {
     /// The main system's disk was replaced by an older copy of it at least
     /// once, and versions are forgotten.
     put_back: bool,
+    /// So many more files are in every version, to make its list long.
+    others: u64,
+    /// How long the list of files of each version is.
+    list_sizes: BTreeMap<Hash, u64>,
     /// The blocks of published files lie here, and not at the origin.
     bucket: Option<Disk>,
     members: Shared<CoordinatorStats>,
@@ -407,7 +414,8 @@ fn cut(bytes: &[u8]) -> (Hash, Vec<VerifiedBlob>) {
 impl World {
     /// The main system and `robots` nodes, all started, with one version.
     /// With `bucket`, the blocks of published files are read from there.
-    fn new(seed: u64, robots: usize, bucket: bool) -> World {
+    /// There are `others` files that nobody reads.
+    fn new(seed: u64, robots: usize, bucket: bool, others: u64) -> World {
         let mut rng = Rng::new(seed);
         let machine = |i: usize, rng: &mut Rng| Machine {
             process: None,
@@ -447,6 +455,8 @@ impl World {
             made: Arc::default(),
             ever: Vec::new(),
             put_back: false,
+            others,
+            list_sizes: BTreeMap::new(),
             bucket: bucket.then(Disk::default),
             members: shared(CoordinatorStats::default()),
             contents: BTreeMap::new(),
@@ -1104,7 +1114,11 @@ impl World {
             }
             entries.push(FileEntry { path: path.clone(), list, len: bytes.len() as u64 });
         }
+        for i in 0..self.others {
+            entries.push(FileEntry { path: format!("others/{i:0>60}"), list: entries[0].list, len: entries[0].len });
+        }
         let catalog = seal(&Catalog::new(entries).unwrap().encode());
+        self.list_sizes.insert(catalog.name(), catalog.len() as u64);
         self.store.put(&catalog);
         self.contents.insert(catalog.name(), files);
         let next = Head { version: base.version + 1, manifest: catalog.name() };
@@ -1169,6 +1183,7 @@ impl World {
         let read = Read {
             what: what.clone(),
             stage: Stage::Head,
+            newest: None,
             started: self.now,
             answered_then,
             version: None,
@@ -1249,8 +1264,9 @@ impl World {
         if self.machines[m].answered_before == Some(head) {
             self.machines[m].answered_before = None;
         }
-        self.check(confirmed || self.machines[m].disk.size(&head.manifest).is_some(), || {
-            format!("machine {m} names version {head:?} and does not hold its list of files")
+        let has_list = self.machines[m].process.as_ref().unwrap().catalogs.contains_key(&head.manifest);
+        self.check(has_list || !self.machines[m].keep_reading, || {
+            format!("machine {m} names version {head:?} without its list of files")
         });
         self.machines[m].goes_by = head;
         let newest = self.machines[m].answered;
@@ -1262,7 +1278,7 @@ impl World {
 
     fn has_catalog(&mut self, m: usize, read: u64, stage: Stage) {
         let head = match stage {
-            Stage::HeldFirst(head) => return self.current(m, read, head, true),
+            Stage::HeldFirst(head, confirmed) => return self.current(m, read, head, confirmed),
             Stage::Catalog(head) => head,
             _ => unreachable!(),
         };
@@ -1318,7 +1334,7 @@ impl World {
         // this machine could not reach the bucket.
         let machine = &self.machines[m];
         let version = match read.stage {
-            Stage::HeldFirst(head) => Some(head),
+            Stage::HeldFirst(head, _) => Some(head),
             _ => read.version.map(|(head, _)| head),
         };
         let can_be_had = !matches!(read.what, What::Handed(_))
@@ -1326,6 +1342,32 @@ impl World {
             && !(machine.no_bucket || read.started < machine.bucket_since);
         self.check(end != End::Nobody || !can_be_had, || format!("{:?} is said not to exist", read.what));
         self.ends.push((m, read.what, end, took));
+    }
+
+    /// The node has no version that it can name to this reader.
+    fn names_none(&mut self, m: usize, read: u64, newest: Newest) {
+        let started = self.reading(m, read).started;
+        match newest.out {
+            Some(out) if out.settled || self.now - started >= SILENCE => self.end(m, read, End::MainOut),
+            Some(_) => {
+                let run = self.machines[m].process.as_ref().unwrap().run;
+                self.at(50 * MILLI, Event::AskAgain { machine: m, run, read });
+            }
+            None if newest.head.is_some() && newest.other.is_some() => {
+                self.check(self.put_back, || {
+                    format!("machine {m} says that the main system has gone back: {newest:?}")
+                });
+                self.end(m, read, End::MainBehind);
+            }
+            None => self.end(m, read, End::NoVersion),
+        }
+    }
+
+    /// Does machine `m` hold the list of files of version `head`? One that
+    /// is large for its cache may have been dropped.
+    fn holds_on_to(&self, m: usize, head: Head) -> bool {
+        let large = self.list_sizes[&head.manifest] > self.machines[m].budget / 4;
+        large || self.machines[m].disk.size(&head.manifest).is_some()
     }
 
     /// Go on with a read.
@@ -1338,35 +1380,33 @@ impl World {
                 if let Some(head) = newest.head {
                     process.versions.insert(head.version, head.manifest);
                 }
-                match (newest.to_name(keeps), newest.out) {
-                    (Some((head, true)), _) if keeps => {
-                        self.need_catalog(m, read, Stage::HeldFirst(head), head.manifest)
-                    }
-                    (Some((head, confirmed)), _) => self.current(m, read, head, confirmed),
-                    (None, Some(out)) if out.settled || self.now - reading.started >= SILENCE => {
-                        self.end(m, read, End::MainOut)
-                    }
-                    (None, Some(_)) => {
-                        let run = process.run;
-                        self.at(50 * MILLI, Event::AskAgain { machine: m, run, read });
-                    }
-                    (None, None) if newest.head.is_some() && newest.other.is_some() => {
-                        self.check(self.put_back, || {
-                            format!("machine {m} says that the main system has gone back: {newest:?}")
+                reading.newest = Some(newest);
+                match newest.to_name(keeps) {
+                    Some((head, confirmed)) if keeps => {
+                        self.check(confirmed || self.holds_on_to(m, head), || {
+                            format!("machine {m} would name version {head:?} and does not hold its list of files")
                         });
-                        self.end(m, read, End::MainBehind);
+                        self.need_catalog(m, read, Stage::HeldFirst(head, confirmed), head.manifest)
                     }
-                    (None, None) => self.end(m, read, End::NoVersion),
+                    Some((head, confirmed)) => self.current(m, read, head, confirmed),
+                    None => self.names_none(m, read, newest),
                 }
             }
-            Answer::Blobs(Err(Lost::CutOff { .. })) if matches!(reading.stage, Stage::HeldFirst(_)) => {
+            Answer::Blobs(Err(Lost::CutOff { .. })) if matches!(reading.stage, Stage::HeldFirst(_, true)) => {
                 self.ask_head(m, read)
+            }
+            // It had a list too large to hold on to, and nobody in reach has it.
+            Answer::Blobs(Err(Lost::CutOff { .. } | Lost::Nobody(_)))
+                if matches!(reading.stage, Stage::HeldFirst(_, false)) =>
+            {
+                let newest = reading.newest.unwrap();
+                self.names_none(m, read, newest)
             }
             Answer::Blobs(Err(Lost::CutOff { .. })) => self.end(m, read, End::CutOff),
             Answer::Blobs(Err(Lost::Nobody(_))) => self.end(m, read, End::Nobody),
             Answer::Blobs(Err(Lost::Store)) => self.check(false, || "a store failed".into()),
             Answer::Blobs(Ok(blobs)) => match reading.stage {
-                stage @ (Stage::HeldFirst(head) | Stage::Catalog(head)) => {
+                stage @ (Stage::HeldFirst(head, _) | Stage::Catalog(head)) => {
                     let catalog = Arc::new(Catalog::decode(&blobs[0]).unwrap());
                     process.catalogs.insert(head.manifest, catalog);
                     self.has_catalog(m, read, stage);
@@ -1913,9 +1953,13 @@ fn storm(seed: u64) -> Tally {
     let robots = 3 + pick.below(6) as usize;
     // One swarm in four leaves its files in a bucket, and in one in four the
     // main system may lose what it knew last.
-    let mut world = World::new(seed, robots, pick.below(4) == 0);
+    let bucket = pick.below(4) == 0;
     let forgets = pick.below(4) == 0;
     let small = pick.below(3) == 0;
+    // Most of the small ones have long lists of files (up to 40 KB), so that
+    // a node may not be able to hold on to one.
+    let others = if small { Rng::for_stream(seed, 2).below(600).saturating_sub(200) } else { 0 };
+    let mut world = World::new(seed, robots, bucket, others);
     for machine in &mut world.machines[1..] {
         machine.lies = pick.below(6) == 0;
         if small {
@@ -2022,7 +2066,7 @@ fn twenty_robots_split_and_meet_again_without_the_main_system() {
     const ROBOTS: usize = 20;
     const LIAR: usize = 4;
     for seed in number("CHORUSDB_CHAOS_SEED").map_or(1..=10, |seed| seed..=seed) {
-        let mut world = World::new(seed, ROBOTS, false);
+        let mut world = World::new(seed, ROBOTS, false, 0);
         for machine in &mut world.machines[1..] {
             machine.keep_reading = true;
         }
