@@ -130,11 +130,9 @@ struct Read {
     what: What,
     stage: Stage,
     started: Micros,
-    /// The newest version when it started.
-    newest_then: u64,
     /// The newest version this machine had answered with when it started.
-    answered_then: u64,
-    version: Option<(u64, bool)>,
+    answered_then: Head,
+    version: Option<(Head, bool)>,
     tag: Hash,
     list: Option<Arc<FileList>>,
     got: Vec<u8>,
@@ -145,11 +143,13 @@ struct Read {
 #[derive(Clone, Debug, PartialEq)]
 enum End {
     /// The right bytes, of this version (confirmed or not).
-    Read(Option<(u64, bool)>),
+    Read(Option<(Head, bool)>),
     /// The version has no file of that name, or the node never heard of it.
     NoSuch,
     /// The main system is out, and this node does not answer without it.
     MainOut,
+    /// The main system has forgotten the version this node goes by.
+    MainBehind,
     /// Out of reach, and nobody else has it.
     CutOff,
     /// Nobody has it.
@@ -184,6 +184,8 @@ struct Process {
     versions: BTreeMap<u64, Hash>,
     catalogs: BTreeMap<Hash, Arc<Catalog>>,
     lists: BTreeMap<Hash, Arc<FileList>>,
+    /// Blocks it knows a place of in the bucket, if there is one.
+    places: BTreeSet<Hash>,
     reads: BTreeMap<u64, Read>,
 }
 
@@ -197,6 +199,10 @@ struct Machine {
     group: usize,
     keep_reading: bool,
     lies: bool,
+    /// It cannot reach the bucket.
+    no_bucket: bool,
+    /// What it asked the bucket for until then may have failed.
+    bucket_since: Micros,
     budget: u64,
     // What survives a crash.
     disk: Disk,
@@ -204,9 +210,12 @@ struct Machine {
     /// The other nodes and where they are, if it has ever been told.
     known: Option<BTreeMap<NodeId, usize>>,
     /// The newest version it has answered with.
-    answered: u64,
+    answered: Head,
+    /// The one before it was last started with the main system in reach. If
+    /// that has forgotten it since, this machine goes by its first word.
+    answered_before: Option<Head>,
     /// The version its last reader of the newest version was sent to.
-    goes_by: u64,
+    goes_by: Head,
 }
 
 /// One direction between two nodes: a connection, or none.
@@ -297,6 +306,8 @@ enum Action {
 struct Ctx {
     me: NodeId,
     now: Micros,
+    /// Requests to the origin for these are answered by the bucket.
+    places: BTreeSet<Hash>,
     actions: Vec<Action>,
 }
 
@@ -318,6 +329,9 @@ impl Net for Ctx {
     }
     fn reset(&mut self, peer: NodeId) {
         self.actions.push(Action::Reset(peer));
+    }
+    fn elsewhere(&self, peer: NodeId, name: &Hash) -> bool {
+        peer == ORIGIN && self.places.contains(name)
     }
 }
 
@@ -347,8 +361,15 @@ struct World {
     // The main system's disk, and what is published.
     store: Disk,
     head: Arc<Mutex<Head>>,
-    /// Every version that was ever made, by number.
+    /// The versions that led to that one, by number.
     made: Arc<Mutex<BTreeMap<u64, Hash>>>,
+    /// Every version that was ever the newest, with since when.
+    ever: Vec<(Micros, Head)>,
+    /// The main system's disk was replaced by an older copy of it at least
+    /// once, and versions are forgotten.
+    put_back: bool,
+    /// The blocks of published files lie here, and not at the origin.
+    bucket: Option<Disk>,
     members: Shared<CoordinatorStats>,
     contents: BTreeMap<Hash, Files>,
     handed: BTreeMap<Hash, Arc<Vec<u8>>>,
@@ -359,6 +380,11 @@ struct World {
     /// them had never heard of each other.
     pairs: (u64, u64),
     trace: bool,
+}
+
+/// Before there is any version.
+fn nothing() -> Head {
+    Head { version: 0, manifest: Hash::of(b"") }
 }
 
 /// The coordinator's.
@@ -380,7 +406,8 @@ fn cut(bytes: &[u8]) -> (Hash, Vec<VerifiedBlob>) {
 
 impl World {
     /// The main system and `robots` nodes, all started, with one version.
-    fn new(seed: u64, robots: usize) -> World {
+    /// With `bucket`, the blocks of published files are read from there.
+    fn new(seed: u64, robots: usize, bucket: bool) -> World {
         let mut rng = Rng::new(seed);
         let machine = |i: usize, rng: &mut Rng| Machine {
             process: None,
@@ -390,12 +417,15 @@ impl World {
             group: 0,
             keep_reading: i > 0 && rng.below(3) > 0,
             lies: false,
+            no_bucket: false,
+            bucket_since: 0,
             budget: 100_000_000,
             disk: Disk::default(),
             heads: Arc::default(),
             known: None,
-            answered: 0,
-            goes_by: 0,
+            answered: nothing(),
+            answered_before: None,
+            goes_by: nothing(),
         };
         let machines = (0..=robots).map(|i| machine(i, &mut rng)).collect();
         let mut world = World {
@@ -413,8 +443,11 @@ impl World {
             next_id: 2,
             serial: 0,
             store: Disk::default(),
-            head: Arc::new(Mutex::new(Head { version: 0, manifest: Hash::of(b"") })),
+            head: Arc::new(Mutex::new(nothing())),
             made: Arc::default(),
+            ever: Vec::new(),
+            put_back: false,
+            bucket: bucket.then(Disk::default),
             members: shared(CoordinatorStats::default()),
             contents: BTreeMap::new(),
             handed: BTreeMap::new(),
@@ -452,8 +485,27 @@ impl World {
         self.machines[MAIN].process.is_some()
     }
 
-    fn newest(&self) -> u64 {
-        self.head.lock().unwrap().version
+    fn newest(&self) -> Head {
+        *self.head.lock().unwrap()
+    }
+
+    /// Write down which version is the newest, if that has changed.
+    fn note_newest(&mut self) {
+        let head = self.newest();
+        if self.ever.last().is_none_or(|(_, last)| *last != head) {
+            self.ever.push((self.now, head));
+        }
+    }
+
+    /// Was `head` the newest version at some time since `then`?
+    fn was_newest(&self, head: Head, then: Micros) -> bool {
+        let until = self.ever.iter().skip(1).map(|(at, _)| *at).chain([Micros::MAX]);
+        self.ever.iter().zip(until).any(|((_, one), until)| *one == head && until >= then)
+    }
+
+    /// The main system has had this version and does not know it any more.
+    fn forgotten(&self, head: Head) -> bool {
+        head.version > 0 && self.made.lock().unwrap().get(&head.version) != Some(&head.manifest)
     }
 
     fn start(&mut self, m: usize) {
@@ -475,6 +527,7 @@ impl World {
             versions: BTreeMap::new(),
             catalogs: BTreeMap::new(),
             lists: BTreeMap::new(),
+            places: BTreeSet::new(),
             reads: BTreeMap::new(),
         };
         if m == MAIN {
@@ -491,6 +544,10 @@ impl World {
             }));
             let origin =
                 Origin::with_store(shared(Default::default()), Default::default(), Box::new(self.store.clone()));
+            let origin = match self.bucket {
+                Some(_) => origin.with_blocks_elsewhere(BLOCK as u64),
+                None => origin,
+            };
             process.nodes.insert(ORIGIN, Box::new(origin));
             process.nodes.insert(COORDINATOR, Box::new(coordinator));
         } else {
@@ -512,7 +569,13 @@ impl World {
             self.place.insert(id, m);
             if reached {
                 self.registered.insert(id, self.now);
+                // Whoever starts it again wants it to go by what the main
+                // system says now.
+                if self.forgotten(self.machines[m].answered) {
+                    (self.machines[m].answered, self.machines[m].goes_by) = (nothing(), nothing());
+                }
             }
+            self.machines[m].answered_before = reached.then_some(self.machines[m].answered);
             process.book.extend(known.iter().map(|(id, m)| (*id, *m)));
             process.listed = !reached;
             let seed = self.rng.next_u64();
@@ -879,11 +942,10 @@ impl World {
         let old = |world: &mut World| {
             // A real one, but an old one; or one it made up.
             if world.rng.below(2) == 0 {
-                let version = 1 + world.rng.below(world.newest());
-                let manifest = world.made.lock().unwrap()[&version];
-                signer().sign(Head { version, manifest })
+                let any = world.rng.below(world.ever.len() as u64) as usize;
+                signer().sign(world.ever[any].1)
             } else {
-                let version = world.newest() + 1 + world.rng.below(100);
+                let version = world.newest().version + 1 + world.rng.below(100);
                 Signer::from_seed([9; 32]).sign(Head { version, manifest: Hash::of(&version.to_le_bytes()) })
             }
         };
@@ -917,14 +979,22 @@ impl World {
     // ---------------------------------------------------------------- nodes
 
     fn call(&mut self, m: usize, id: NodeId, f: impl FnOnce(&mut Box<dyn Node>, &mut dyn Net)) {
-        let Some(mut node) = self.machines[m].process.as_mut().and_then(|p| p.nodes.remove(&id)) else { return };
-        let mut net = Ctx { me: id, now: self.now, actions: Vec::new() };
+        let Some(process) = self.machines[m].process.as_mut() else { return };
+        let Some(mut node) = process.nodes.remove(&id) else { return };
+        let places = std::mem::take(&mut process.places);
+        let mut net = Ctx { me: id, now: self.now, places, actions: Vec::new() };
         f(&mut node, &mut net);
-        self.machines[m].process.as_mut().unwrap().nodes.insert(id, node);
-        let run = self.machines[m].process.as_ref().unwrap().run;
+        process.nodes.insert(id, node);
+        let (run, places) = (process.run, net.places);
+        if m == MAIN {
+            self.note_newest();
+        }
         for action in net.actions {
             match action {
                 Action::Send(to, _) if to == PUBLISHER => {}
+                Action::Send(ORIGIN, Message::Get { name } | Message::GetIfIdle { name }) if places.contains(&name) => {
+                    self.fetch(m, run, id, name);
+                }
                 Action::Send(to, msg) => {
                     self.say(|| format!("{id} -> {to}: {}", brief(&msg)));
                     self.send(id, to, msg);
@@ -933,6 +1003,7 @@ impl World {
                 Action::Reset(to) => self.reset(id, to),
             }
         }
+        self.machines[m].process.as_mut().unwrap().places = places;
         // Readers go on with what they were given.
         loop {
             let mail = std::mem::take(&mut *self.mail.lock().unwrap());
@@ -945,6 +1016,21 @@ impl World {
                 }
             }
         }
+    }
+
+    /// What `source::ViaSource` does: a block is read from the bucket, and
+    /// the node is told as if the origin had answered.
+    fn fetch(&mut self, m: usize, run: u64, id: NodeId, name: Hash) {
+        let found = self.bucket.as_mut().and_then(|bucket| bucket.get(&name)).filter(|_| !self.machines[m].no_bucket);
+        let (msg, delay) = match found {
+            Some(blob) => {
+                let delay = self.rng.below(60 * MILLI) + blob.len() as u64;
+                (Message::Blob { name, bytes: Arc::from(blob.bytes()) }, delay)
+            }
+            None => (Message::Missing { name }, self.rng.below(2 * SECOND)),
+        };
+        self.say(|| format!("{id} fetches {name:?} from the bucket: {}", brief(&msg)));
+        self.at(delay, Event::Deliver { from: ORIGIN, to: id, machine: m, run, msg });
     }
 
     fn local(&mut self, m: usize, request: Local) {
@@ -1012,7 +1098,10 @@ impl World {
         let mut entries = Vec::new();
         for (path, bytes) in &files {
             let (list, blobs) = cut(bytes);
-            blobs.iter().for_each(|blob| assert!(self.store.put(blob)));
+            for (i, blob) in blobs.iter().enumerate() {
+                let to = self.bucket.as_mut().filter(|_| i > 0).unwrap_or(&mut self.store);
+                assert!(to.put(blob));
+            }
             entries.push(FileEntry { path: path.clone(), list, len: bytes.len() as u64 });
         }
         let catalog = seal(&Catalog::new(entries).unwrap().encode());
@@ -1025,8 +1114,36 @@ impl World {
         } else {
             *self.head.lock().unwrap() = next;
             self.made.lock().unwrap().insert(next.version, next.manifest);
+            self.note_newest();
         }
         self.say(|| format!("version {} is published", next.version));
+    }
+
+    /// The main system's disk is lost, and an older copy of it put in its
+    /// place. (It is not running.)
+    fn put_back(&mut self) {
+        let newest = self.newest();
+        if newest.version == 1 {
+            return;
+        }
+        let version = 1 + self.rng.below(newest.version - 1);
+        let mut made = self.made.lock().unwrap();
+        made.split_off(&(version + 1));
+        *self.head.lock().unwrap() = Head { version, manifest: made[&version] };
+        // What came later is not in the copy.
+        let mut kept: BTreeSet<Hash> = made.values().copied().collect();
+        for file in made.values().flat_map(|manifest| self.contents[manifest].values()) {
+            kept.extend(cut(file).1.iter().map(|blob| blob.name()));
+        }
+        drop(made);
+        for (name, _) in self.store.list() {
+            if !kept.contains(&name) {
+                self.store.remove(&name);
+            }
+        }
+        self.put_back = true;
+        self.note_newest();
+        self.say(|| format!("the main system is put back from version {} to {version}", newest.version));
     }
 
     /// A program on machine `m` hands over a file.
@@ -1046,14 +1163,13 @@ impl World {
     /// Start a read, as `reader::Reader` does it.
     fn read(&mut self, m: usize, what: What) {
         self.serial += 1;
-        let (id, newest_then, answered_then) = (self.serial, self.newest(), self.machines[m].answered);
+        let (id, answered_then) = (self.serial, self.machines[m].answered);
         let Some(process) = self.machines[m].process.as_mut() else { return };
         self.serial += 1;
         let read = Read {
             what: what.clone(),
             stage: Stage::Head,
             started: self.now,
-            newest_then,
             answered_then,
             version: None,
             tag: Hash::of(b""),
@@ -1067,8 +1183,9 @@ impl World {
             What::Version(n, _) => match self.machines[m].process.as_ref().unwrap().versions.get(&n).copied() {
                 None => self.end(m, id, End::NoSuch),
                 Some(manifest) => {
-                    self.reading(m, id).version = Some((n, true));
-                    self.need_catalog(m, id, Stage::Catalog(Head { version: n, manifest }), manifest);
+                    let head = Head { version: n, manifest };
+                    self.reading(m, id).version = Some((head, true));
+                    self.need_catalog(m, id, Stage::Catalog(head), manifest);
                 }
             },
             What::Handed(tag) => self.need_list(m, id, tag),
@@ -1112,20 +1229,34 @@ impl World {
         }
     }
 
-    /// The reader has the answer to "which version is the newest?".
+    /// The reader has the answer to "which version is the newest?". A program
+    /// that only wanted to know that has its answer too, so whatever is to be
+    /// said about it is said here and not when the read ends.
     fn current(&mut self, m: usize, read: u64, head: Head, confirmed: bool) {
         let reading = self.reading(m, read);
-        let (newest_then, answered_then) = (reading.newest_then, reading.answered_then);
-        reading.version = Some((head.version, confirmed));
-        let made = self.made.lock().unwrap().get(&head.version).copied();
-        self.check(made == Some(head.manifest), || format!("machine {m} answers with version {head:?}, never made"));
-        self.check(!confirmed || head.version >= newest_then, || {
-            format!("machine {m} calls version {} confirmed, but {newest_then} was out", head.version)
+        let (started, last) = (reading.started, reading.answered_then);
+        reading.version = Some((head, confirmed));
+        self.check(self.ever.iter().any(|(_, one)| *one == head), || {
+            format!("machine {m} answers with version {head:?}, never made")
         });
-        self.check(head.version >= answered_then, || {
-            format!("machine {m} goes back from version {answered_then} to {}", head.version)
+        self.check(!confirmed || self.was_newest(head, started), || {
+            format!("machine {m} calls version {head:?} confirmed, which the main system does not name")
         });
-        self.machines[m].goes_by = head.version;
+        let starts_anew = confirmed && self.machines[m].answered_before == Some(last) && self.forgotten(last);
+        self.check(head == last || head.version > last.version || starts_anew, || {
+            format!("machine {m} goes back from version {last:?} to {head:?}")
+        });
+        if self.machines[m].answered_before == Some(head) {
+            self.machines[m].answered_before = None;
+        }
+        self.check(confirmed || self.machines[m].disk.size(&head.manifest).is_some(), || {
+            format!("machine {m} names version {head:?} and does not hold its list of files")
+        });
+        self.machines[m].goes_by = head;
+        let newest = self.machines[m].answered;
+        if head.version > newest.version || (starts_anew && newest == last) {
+            self.machines[m].answered = head;
+        }
         self.need_catalog(m, read, Stage::Catalog(head), head.manifest);
     }
 
@@ -1148,7 +1279,11 @@ impl World {
 
     fn has_list(&mut self, m: usize, read: u64, list: Arc<FileList>) {
         let reading = self.reading(m, read);
-        (reading.stage, reading.list) = (Stage::Blocks, Some(list));
+        let by_path = !matches!(reading.what, What::Handed(_));
+        (reading.stage, reading.list) = (Stage::Blocks, Some(list.clone()));
+        if by_path && self.bucket.is_some() {
+            self.machines[m].process.as_mut().unwrap().places.extend(list.blocks());
+        }
         self.next_window(m, read);
     }
 
@@ -1169,10 +1304,7 @@ impl World {
         let (what, got, version) = (reading.what.clone(), std::mem::take(&mut reading.got), reading.version);
         let right = match &what {
             What::Handed(tag) => self.handed[tag].clone(),
-            What::Latest(path) | What::Version(_, path) => {
-                let manifest = self.made.lock().unwrap()[&version.unwrap().0];
-                self.contents[&manifest][path].clone()
-            }
+            What::Latest(path) | What::Version(_, path) => self.contents[&version.unwrap().0.manifest][path].clone(),
         };
         self.check(got == *right, || format!("machine {m} was given wrong bytes for {what:?}"));
         self.end(m, read, End::Read(version));
@@ -1182,11 +1314,17 @@ impl World {
         let read = self.machines[m].process.as_mut().unwrap().reads.remove(&read).unwrap();
         let took = self.now - read.started;
         self.say(|| format!("machine {m}: {:?} ends after {took}: {end:?}", read.what));
-        let published = !matches!(read.what, What::Handed(_));
-        self.check(end != End::Nobody || !published, || format!("{:?} is said not to exist", read.what));
-        if let (What::Latest(_), End::Read(_) | End::NoSuch, Some((version, _))) = (&read.what, &end, read.version) {
-            self.machines[m].answered = self.machines[m].answered.max(version);
-        }
+        // A published file can be had, unless the version is forgotten or
+        // this machine could not reach the bucket.
+        let machine = &self.machines[m];
+        let version = match read.stage {
+            Stage::HeldFirst(head) => Some(head),
+            _ => read.version.map(|(head, _)| head),
+        };
+        let can_be_had = !matches!(read.what, What::Handed(_))
+            && !version.is_some_and(|head| self.forgotten(head))
+            && !(machine.no_bucket || read.started < machine.bucket_since);
+        self.check(end != End::Nobody || !can_be_had, || format!("{:?} is said not to exist", read.what));
         self.ends.push((m, read.what, end, took));
     }
 
@@ -1200,18 +1338,25 @@ impl World {
                 if let Some(head) = newest.head {
                     process.versions.insert(head.version, head.manifest);
                 }
-                match (newest.head, newest.out) {
-                    (None, None) => self.end(m, read, End::NoVersion),
-                    (Some(head), None) if keeps => self.need_catalog(m, read, Stage::HeldFirst(head), head.manifest),
-                    (Some(head), None) => self.current(m, read, head, true),
-                    (Some(head), Some(_)) if keeps => self.current(m, read, head, false),
-                    (_, Some(out)) if out.settled || self.now - reading.started >= SILENCE => {
+                match (newest.to_name(keeps), newest.out) {
+                    (Some((head, true)), _) if keeps => {
+                        self.need_catalog(m, read, Stage::HeldFirst(head), head.manifest)
+                    }
+                    (Some((head, confirmed)), _) => self.current(m, read, head, confirmed),
+                    (None, Some(out)) if out.settled || self.now - reading.started >= SILENCE => {
                         self.end(m, read, End::MainOut)
                     }
-                    (_, Some(_)) => {
+                    (None, Some(_)) => {
                         let run = process.run;
                         self.at(50 * MILLI, Event::AskAgain { machine: m, run, read });
                     }
+                    (None, None) if newest.head.is_some() && newest.other.is_some() => {
+                        self.check(self.put_back, || {
+                            format!("machine {m} says that the main system has gone back: {newest:?}")
+                        });
+                        self.end(m, read, End::MainBehind);
+                    }
+                    (None, None) => self.end(m, read, End::NoVersion),
                 }
             }
             Answer::Blobs(Err(Lost::CutOff { .. })) if matches!(reading.stage, Stage::HeldFirst(_)) => {
@@ -1250,7 +1395,7 @@ impl World {
         let newest = self.newest();
         let what = match self.rng.below(10) {
             0..=5 => What::Latest(path),
-            6..=7 => What::Version(1 + self.rng.below(newest), path),
+            6..=7 => What::Version(1 + self.rng.below(newest.version), path),
             _ => match self.handed.len() as u64 {
                 0 => What::Latest(path),
                 n => {
@@ -1338,9 +1483,21 @@ impl World {
 
     fn heal_links(&mut self, dead_for: Micros) {
         self.silent.clear();
-        self.machines.iter_mut().for_each(|machine| machine.group = 0);
+        for m in 1..self.machines.len() {
+            self.machines[m].group = 0;
+            self.reach_bucket(m, true);
+        }
+        self.machines[MAIN].group = 0;
         self.links_changed(dead_for);
         self.say(|| "all links are fine again".into());
+    }
+
+    fn reach_bucket(&mut self, m: usize, reaches: bool) {
+        if std::mem::replace(&mut self.machines[m].no_bucket, !reaches) == reaches {
+            self.say(|| format!("machine {m} {} reach the bucket", if reaches { "can" } else { "cannot" }));
+            // (It asks its neighbours for what it did not get.)
+            self.machines[m].bucket_since = self.now + 10 * SECOND;
+        }
     }
 
     fn split(&mut self, groups: usize, main_in: usize) {
@@ -1353,15 +1510,23 @@ impl World {
         self.links_changed(SECOND);
     }
 
-    fn mischief(&mut self) {
+    /// Something fails or is repaired. With `forgets`, the main system may be
+    /// put back to an older state while it is out.
+    fn mischief(&mut self, forgets: bool) {
         let machines = self.machines.len();
         let one = 1 + self.rng.below(machines as u64 - 1) as usize;
+        if self.bucket.is_some() && self.rng.below(8) == 0 {
+            return self.reach_bucket(one, self.machines[one].no_bucket);
+        }
         match self.rng.below(20) {
             0..=2 => {
                 let power = self.rng.below(3) == 0;
                 self.crash(MAIN, power);
             }
             3..=5 => {
+                if !self.main_runs() && forgets && self.rng.below(2) == 0 {
+                    self.put_back();
+                }
                 if !self.main_runs() && self.rng.below(2) == 0 {
                     self.publish();
                 }
@@ -1479,7 +1644,9 @@ impl World {
                 differ = self.versions_differ();
             }
         }
-        self.check(differ.is_none(), || differ.clone().unwrap_or_default());
+        // (One that went by a version that is forgotten since stays with it,
+        // and one that was started again does not take it from the others.)
+        self.check(differ.is_none() || self.put_back, || differ.clone().unwrap_or_default());
         // What one of them holds, all of them can read.
         let files: Vec<(What, Arc<Vec<u8>>)> =
             self.handed.iter().map(|(tag, bytes)| (What::Handed(*tag), bytes.clone())).collect();
@@ -1492,62 +1659,66 @@ impl World {
             let path = format!("f{i}");
             // Which machines can read it in which version. (They may still
             // learn of a newer one from somebody who lies at other times.)
-            let made: Vec<(u64, Hash)> =
-                self.made.lock().unwrap().iter().map(|(v, manifest)| (*v, *manifest)).collect();
-            let mut can = BTreeSet::new();
+            let mut can = Vec::new();
             for m in (1..self.machines.len()).filter(|m| self.machines[*m].keep_reading) {
                 let company = self.company(m);
-                for (version, manifest) in &made {
-                    let bytes = self.contents[manifest].get(&path);
-                    if bytes.is_some_and(|bytes| self.held(&company, bytes, Some(*manifest))) {
-                        can.insert((m, *version));
+                for (_, head) in &self.ever {
+                    let bytes = self.contents[&head.manifest].get(&path);
+                    if bytes.is_some_and(|bytes| self.held(&company, bytes, Some(head.manifest))) {
+                        can.push((m, *head));
                     }
                 }
             }
             for (m, what, end, took) in self.all_read(|_, _| Some(What::Latest(path.clone()))) {
                 let version = self.machines[m].goes_by;
-                self.check(!can.contains(&(m, version)) || matches!(end, End::Read(_)), || {
-                    format!("machine {m} cannot read {what:?} in version {version}, which another one holds: {end:?} after {took}")
+                let has_none = end == End::MainOut && (!self.has_a_version(m) || self.put_back);
+                self.check(!can.contains(&(m, version)) || matches!(end, End::Read(_)) || has_none, || {
+                    format!("machine {m} cannot read {what:?} in version {version:?}, which another one holds: {end:?} after {took}")
                 });
             }
         }
+    }
+
+    /// Is there a version that machine `m` could go by while the main system
+    /// is out? One that has gone by a version nobody here has the list of
+    /// stays with that one.
+    fn has_a_version(&self, m: usize) -> bool {
+        let goes_by = self.machines[m].heads.lock().unwrap().first().map(|signed| signed.claimed().version);
+        let mut heads = self.ever.iter().map(|(_, head)| head).filter(|head| Some(head.version) >= goes_by);
+        heads.any(|head| self.company(m).iter().any(|o| self.machines[*o].disk.size(&head.manifest).is_some()))
     }
 
     /// Ask every machine for the newest version while the main system is
     /// out. Returns two that can reach each other and do not agree.
     fn versions_differ(&mut self) -> Option<String> {
         let ends = self.all_read(|_, _| Some(What::Latest("f0".into())));
-        let mut newest: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut newest: BTreeMap<usize, Head> = BTreeMap::new();
         for (m, what, end, took) in &ends {
             let keeps = self.machines[*m].keep_reading;
             self.check(*took <= 45 * SECOND, || format!("machine {m}: {what:?} took {took}"));
             match end {
-                // (One that has met neither the main system nor any other
-                // machine has nothing to go by.)
+                // (After the main system was put back, what others hold may
+                // be what it does not take from them.)
                 End::MainOut => {
-                    let newcomer = self.machines[*m].heads.lock().unwrap().is_empty() && self.company(*m).len() == 1;
-                    self.check(!keeps || newcomer, || format!("machine {m} does not keep reading"));
+                    let has_none = !self.has_a_version(*m) || self.put_back;
+                    self.check(!keeps || has_none, || format!("machine {m} does not keep reading"));
                 }
                 End::NoVersion => self.check(false, || format!("machine {m} forgot its version")),
-                End::Nobody => self.check(false, || format!("machine {m} is sure while it is cut off")),
+                End::Nobody if !self.machines[*m].no_bucket => {
+                    self.check(false, || format!("machine {m} is sure while it is cut off"))
+                }
                 _ => self.check(keeps, || format!("machine {m} answers without the main system: {end:?}")),
             }
             newest.insert(*m, self.machines[*m].goes_by);
         }
         let honest = |m: &usize| self.machines[*m].keep_reading && !self.machines[*m].lies;
         for (m, version) in newest.iter().filter(|(m, _)| honest(m)) {
-            let can = |m: &usize| {
-                // One that has gone by a version nobody here has the list of
-                // stays with that one.
-                let goes_by = self.machines[*m].heads.lock().unwrap().first().map(|signed| signed.claimed().version);
-                let made = self.made.lock().unwrap();
-                let mut lists = made.iter().filter(|(version, _)| Some(**version) >= goes_by).map(|(_, list)| list);
-                lists.any(|list| self.company(*m).iter().any(|o| self.machines[*o].disk.size(list).is_some()))
-            };
-            for other in self.company(*m).iter().filter(|o| honest(o) && can(m) && can(o)) {
+            for other in
+                self.company(*m).iter().filter(|o| honest(o) && self.has_a_version(*m) && self.has_a_version(**o))
+            {
                 if newest[other] != *version {
                     return Some(format!(
-                        "machines {m} and {other} answer with versions {version} and {}",
+                        "machines {m} and {other} answer with versions {version:?} and {:?}",
                         newest[other]
                     ));
                 }
@@ -1586,6 +1757,36 @@ impl World {
         }
     }
 
+    /// The first `machines` of them answer with what the main system says is
+    /// the newest version.
+    fn check_newest(&mut self, path: &str, machines: usize) {
+        let newest = self.newest();
+        for (m, what, end, took) in self.all_read(|_, m| (m <= machines).then(|| What::Latest(path.into()))) {
+            let fine = end == End::Read(Some((newest, true))) || end == End::NoSuch;
+            self.check(fine, || format!("machine {m}: {what:?} ends with {end:?} after {took}"));
+        }
+    }
+
+    /// Some nodes go by a version the main system has forgotten. There are
+    /// two ways out of that.
+    fn agree_again(&mut self, by_starting_again: bool) {
+        if by_starting_again {
+            for m in 1..self.machines.len() {
+                self.crash(m, false);
+                self.start(m);
+                self.run_for(10 * SECOND);
+                // Those that have been, are not led astray by the others.
+                self.check_newest("f0", m);
+            }
+            return;
+        }
+        let last = self.ever.iter().map(|(_, head)| head.version).max().unwrap();
+        while self.newest().version <= last {
+            self.publish();
+            self.run_for(SECOND);
+        }
+    }
+
     /// Everything runs, every link is fine, and there has been time to find
     /// each other again.
     fn check_healed(&mut self) {
@@ -1595,12 +1796,8 @@ impl World {
             let out = process.unwrap().report.lock().unwrap().cut_off;
             self.check(!out, || format!("machine {m} does not see that the main system is back"));
         }
-        let newest = self.newest();
         for i in 0..8 {
-            for (m, what, end, took) in self.all_read(|_, _| Some(What::Latest(format!("f{i}")))) {
-                let fine = matches!(end, End::Read(Some((v, true))) if v == newest) || end == End::NoSuch;
-                self.check(fine, || format!("machine {m}: {what:?} ends with {end:?} after {took}"));
-            }
+            self.check_newest(&format!("f{i}"), self.machines.len() - 1);
         }
         // The directory knows what each node holds. (Told in batches.)
         self.run_for(2 * SECOND);
@@ -1612,7 +1809,7 @@ impl World {
         let names: Vec<Hash> = names.into_iter().collect();
         let mut coordinator = self.machines[MAIN].process.as_mut().unwrap().nodes.remove(&COORDINATOR).unwrap();
         for name in &names {
-            let mut net = Ctx { me: COORDINATOR, now: self.now, actions: Vec::new() };
+            let mut net = Ctx { me: COORDINATOR, now: self.now, places: BTreeSet::new(), actions: Vec::new() };
             coordinator.on_message(PUBLISHER, Message::WhoHas { names: vec![*name] }, &mut net);
             for action in net.actions {
                 let Action::Send(_, Message::Sources { entries }) = action else { continue };
@@ -1688,6 +1885,7 @@ impl Tally {
                 End::Read(_) => "read",
                 End::NoSuch => "no such file",
                 End::MainOut => "main system out",
+                End::MainBehind => "main system put back",
                 End::CutOff => "nobody in reach has it",
                 End::Nobody => "nobody has it",
                 End::NoVersion => "no version yet",
@@ -1713,7 +1911,10 @@ impl Tally {
 fn storm(seed: u64) -> Tally {
     let mut pick = Rng::for_stream(seed, 1);
     let robots = 3 + pick.below(6) as usize;
-    let mut world = World::new(seed, robots);
+    // One swarm in four leaves its files in a bucket, and in one in four the
+    // main system may lose what it knew last.
+    let mut world = World::new(seed, robots, pick.below(4) == 0);
+    let forgets = pick.below(4) == 0;
     let small = pick.below(3) == 0;
     for machine in &mut world.machines[1..] {
         machine.lies = pick.below(6) == 0;
@@ -1726,7 +1927,7 @@ fn storm(seed: u64) -> Tally {
     let mut tally = Tally::default();
     for _ in 0..60 + pick.below(120) {
         if pick.below(3) == 0 {
-            world.mischief();
+            world.mischief(forgets);
         }
         for m in 1..=robots {
             if pick.below(3) == 0 {
@@ -1766,7 +1967,13 @@ fn storm(seed: u64) -> Tally {
     }
     world.run_for(prompt);
     world.check_prompt(healed, prompt);
+    tally.add(&std::mem::take(&mut world.ends));
     if !small {
+        if world.put_back {
+            tally.count("runs in which the main system was put back", 1);
+            world.agree_again(pick.below(2) == 0);
+            world.run_for(prompt);
+        }
         world.check_healed();
     }
     tally
@@ -1800,7 +2007,7 @@ fn whatever_fails_readers_get_the_right_bytes_or_a_clear_no() {
     println!("{:?}, the longest took {} s", all.0, all.1 as f64 / 1e6);
     assert!(failed.is_empty(), "runs that found something: {failed:?}");
     if seeds > 1 {
-        assert!(all.0["read"] > 0 && all.0["read, unconfirmed"] > 0);
+        assert!(all.0["read"] > 0 && all.0["read, unconfirmed"] > 0 && all.0["main system put back"] > 0);
         let [pairs, strangers] =
             ["pairs of robots without the main system", "pairs that had never heard of each other"];
         assert!(all.0[strangers] * 100 <= all.0[pairs], "too many robots do not know of each other");
@@ -1815,20 +2022,21 @@ fn twenty_robots_split_and_meet_again_without_the_main_system() {
     const ROBOTS: usize = 20;
     const LIAR: usize = 4;
     for seed in number("CHORUSDB_CHAOS_SEED").map_or(1..=10, |seed| seed..=seed) {
-        let mut world = World::new(seed, ROBOTS);
+        let mut world = World::new(seed, ROBOTS, false);
         for machine in &mut world.machines[1..] {
             machine.keep_reading = true;
         }
         world.machines[LIAR].lies = true;
         let path = |i: usize| format!("f{i}");
         let version = |end: &End| match end {
-            End::Read(Some(version)) => Some(*version),
+            End::Read(Some((head, confirmed))) => Some((head.version, *confirmed)),
             _ => None,
         };
         // Files that both versions have, so that there is something to read.
         let (first, both): (u64, Vec<usize>) = loop {
             let of = |v: u64| world.contents[&world.made.lock().unwrap()[&v]].clone();
-            let (v, new) = (world.newest(), of(world.newest()));
+            let v = world.newest().version;
+            let new = of(v);
             let old = if v > 1 { of(v - 1) } else { BTreeMap::new() };
             let both: Vec<usize> =
                 (0..8).filter(|i| new.contains_key(&path(*i)) && old.contains_key(&path(*i))).collect();
@@ -1837,7 +2045,7 @@ fn twenty_robots_split_and_meet_again_without_the_main_system() {
             }
             world.publish();
             world.run_for(SECOND);
-            world.check(world.newest() == v + 1, || format!("version {} was not made", v + 1));
+            world.check(world.newest().version == v + 1, || format!("version {} was not made", v + 1));
         };
         // Everybody reads one file of the newest version.
         world.run_for(5 * SECOND);
@@ -1854,7 +2062,7 @@ fn twenty_robots_split_and_meet_again_without_the_main_system() {
         // (They ask every ten seconds, even if nobody reads.)
         world.publish();
         world.run_for(15 * SECOND);
-        let newest = world.newest();
+        let newest = world.newest().version;
         // The main system goes out while they read.
         for m in 1..=ROBOTS {
             world.read(m, What::Latest(path(both[(m / 2) % both.len()])));

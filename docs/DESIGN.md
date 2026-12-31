@@ -1567,11 +1567,15 @@ The checks:
 - `crates/node/tests/chaos.rs`: the real client, coordinator and origin on
   a played network, clock and disk, where programs crash, machines lose
   power, links are slow, go silent or refuse, groups are cut off from each
-  other, blocks vanish and some nodes lie. Every read is checked: the
-  right bytes or an error, never an older version than before, and an end
-  in good time. When the failures stop, everything has to work again. A
-  run follows from one number, so what it finds can be repeated. Each test
-  run does 300 of them; 30,000 were run for this version.
+  other, blocks vanish and some nodes lie. In one run of four the files lie
+  in a bucket that a node may not reach, and in one of four the main system
+  can be put back to an older state. Every read is checked: the right bytes
+  or an error, never an older version than before, none called confirmed
+  that the main system did not name while the reader waited, none named
+  that cannot be read, and an end in good time. When the failures stop,
+  everything has to work again. A run follows from one number, so what it
+  finds can be repeated. Each test run does 300 of them; 30,000 were run
+  for this version.
 - `examples/alone/chaos.py`: the same idea with real programs on real TCP,
   with kills, frozen programs and links cut by the firewall.
 
