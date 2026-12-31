@@ -28,7 +28,10 @@
 //! when they join and fetch the blocks there. Such a swarm starts with a
 //! version that has no files, and `chorusdb index` makes the next ones.
 //! The address is kept in `<store>/source`, so a restart needs no option;
-//! naming another address replaces it.
+//! naming another address replaces it. If the address is a private bucket
+//! ([`ServeOptions::sign_in`]), nodes are told that they must sign in there.
+//! Each does so with a key of its own ([`crate::sign_in`]): this program
+//! needs none, never asks for one and keeps none.
 //!
 //! ## Who may change it
 //!
@@ -66,6 +69,8 @@ use chorusdb_node::{shared, Shared};
 
 use crate::disk::Disk;
 use crate::publish::scan_dir;
+use crate::sign_in::check_region;
+use crate::source::Note;
 use crate::web::Address;
 use crate::writers::{as_rule, read_list};
 use crate::{hex32, listen_on, parse_hex32, random_seed, write_whole};
@@ -98,6 +103,12 @@ pub struct ServeOptions {
     /// while the address is busy with others, as an origin that knows its
     /// own link does. `Some(0)`: not known. `None`: as the store says.
     pub source_mbit: Option<u64>,
+    /// That address is a private bucket: nodes are told to sign in there.
+    /// `None`: as the store says about this address, else no.
+    pub sign_in: Option<bool>,
+    /// The region to sign in for, if it has to be named. `None`: as the
+    /// store says about this address, else it is left to each node.
+    pub region: Option<String>,
 }
 
 /// What the start-up scan of a folder found.
@@ -138,6 +149,8 @@ pub struct Serving {
     /// How many megabits a second that address is taken to send in total
     /// (0: not known, and the origin never says it is busy).
     pub source_mbit: u64,
+    /// Nodes are told to sign in at that address.
+    pub sign_in: bool,
     endpoints: Vec<Endpoint>,
     /// The thread that follows `<store>/writers`, and how to stop it.
     watcher: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
@@ -298,33 +311,80 @@ fn saved_nodes(store: &Path) -> io::Result<Vec<(NodeId, SocketAddr)>> {
         .collect())
 }
 
-/// The web address this store's files are read from, and how many
-/// megabits a second it can send in total (0: not known): what is named
-/// now, else what was written down before. Do not persist rejected options.
-///
-/// The file `<store>/source` holds the address on its first line and,
-/// where the capacity is known, `mbit N` on its second.
-fn source_of(store: &Path, named: Option<&str>, mbit: Option<u64>) -> io::Result<Option<(Address, u64)>> {
-    let path = store.join("source");
-    let saved = match fs::read_to_string(&path) {
+/// Where a swarm's files are read from, as the operator says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Source {
+    address: Address,
+    /// How many megabits a second it can send in total (0: not known).
+    mbit: u64,
+    sign_in: bool,
+    region: Option<String>,
+}
+
+impl Source {
+    /// As it is kept in `<store>/source`: the address, then a line for each
+    /// thing there is to say about it.
+    fn written(&self) -> String {
+        let mut text = format!("{}\n", self.address);
+        if self.mbit > 0 {
+            text.push_str(&format!("mbit {}\n", self.mbit));
+        }
+        if self.sign_in {
+            text.push_str("sign in\n");
+        }
+        if let Some(region) = &self.region {
+            text.push_str(&format!("region {region}\n"));
+        }
+        text
+    }
+}
+
+/// The web address this store's files are read from, and what is known
+/// about it: what `options` say now, else what was written down before. What
+/// was written down about signing in counts only for the address it was
+/// written down for. Do not persist rejected options.
+fn source_of(options: &ServeOptions) -> io::Result<Option<Source>> {
+    let saved = match fs::read_to_string(options.store.join("source")) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    let mut lines = saved.lines();
-    let saved_address = lines.next().filter(|line| !line.trim().is_empty());
-    let saved_mbit = lines.find_map(|line| line.strip_prefix("mbit ")).and_then(|n| n.trim().parse().ok());
-    let Some(text) = named.or(saved_address) else {
-        return match mbit {
-            Some(_) => Err(invalid(
-                "--source-mbit says how much the web address of --source can send, and this store has none".into(),
-            )),
-            None => Ok(None),
+    let wrong = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+    let mut lines = saved.lines().map(str::trim);
+    let saved_address = lines.next().filter(|line| !line.is_empty());
+    let (mut mbit, mut sign_in, mut region) = (0, false, None);
+    for line in lines {
+        if let Some(n) = line.strip_prefix("mbit ") {
+            mbit = n.trim().parse().unwrap_or(0);
+        } else if let Some(name) = line.strip_prefix("region ") {
+            region = Some(name.trim().to_string());
+        } else if line == "sign in" {
+            sign_in = true;
+        }
+    }
+    let Some(text) = options.source.as_deref().or(saved_address) else {
+        let about = if options.source_mbit.is_some() {
+            "--source-mbit says how much the web address of --source can send"
+        } else if options.sign_in.is_some() || options.region.is_some() {
+            "--sign-in, --no-sign-in and --region say how the web address of --source is read"
+        } else {
+            return Ok(None);
         };
+        return Err(invalid(format!("{about}, and this store has none")));
     };
-    let address = Address::parse(text).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
-    let rate: u64 = mbit.or(saved_mbit).unwrap_or(0);
-    Ok(Some((address, rate)))
+    let address = Address::parse(text).map_err(wrong)?;
+    if saved_address.and_then(|saved| Address::parse(saved).ok()).as_ref() != Some(&address) {
+        (sign_in, region) = (false, None);
+    }
+    let sign_in = options.sign_in.unwrap_or(sign_in);
+    if let Some(named) = &options.region {
+        if !sign_in {
+            return Err(wrong("--region goes with --sign-in".into()));
+        }
+        check_region(named).map_err(wrong)?;
+    }
+    let region = options.region.clone().or(region).filter(|_| sign_in);
+    Ok(Some(Source { address, mbit: options.source_mbit.unwrap_or(mbit), sign_in, region }))
 }
 
 /// Start the origin and the coordinator.
@@ -335,10 +395,10 @@ fn source_of(store: &Path, named: Option<&str>, mbit: Option<u64>) -> io::Result
 /// files, as far as its size can tell), and both are accepting connections.
 pub fn start(options: &ServeOptions) -> io::Result<Serving> {
     let store_lock = lock_store(options)?;
-    let source = source_of(&options.store, options.source.as_deref(), options.source_mbit)?;
-    let source_mbit = source.as_ref().map_or(0, |(_, mbit)| *mbit);
+    let read_from = source_of(options)?;
+    let source_mbit = read_from.as_ref().map_or(0, |source| source.mbit);
     let source_rate = source_mbit.checked_mul(125_000).ok_or_else(|| invalid("--source-mbit is too large".into()))?;
-    let source = source.map(|(address, _)| address);
+    let source = read_from.as_ref().map(|source| source.address.clone());
     if let (Some(address), Some(_)) = (&source, &options.folder) {
         return Err(invalid(format!(
             "this swarm reads its files from {address}: put the files there and run `chorusdb index`, \
@@ -428,8 +488,16 @@ pub fn start(options: &ServeOptions) -> io::Result<Serving> {
     let source = source.map(|address| address.to_string());
     // Nodes are told the address, and to ask the origin before they fetch
     // there if the origin keeps count of what the address is sending.
-    let registry = Arc::new(match &source {
-        Some(address) => registry.noting(&crate::source::note_for(address, source_rate > 0)),
+    let registry = Arc::new(match &read_from {
+        Some(source) => registry.noting(
+            &Note {
+                address: source.address.to_string(),
+                ask_first: source_rate > 0,
+                sign_in: source.sign_in,
+                region: source.region.clone(),
+            }
+            .written(),
+        ),
         None => registry,
     });
     // How this program itself reaches nodes "on this host".
@@ -491,10 +559,13 @@ pub fn start(options: &ServeOptions) -> io::Result<Serving> {
         }));
     write_whole(&head_file, &coordinator.head().encode())?;
     // All options, saved state and listener bindings have passed validation.
-    if let Some(address) = &source {
-        if options.source.is_some() || options.source_mbit.is_some() {
-            let capacity = if source_mbit > 0 { format!("mbit {source_mbit}\n") } else { String::new() };
-            write_whole(&options.store.join("source"), format!("{address}\n{capacity}").as_bytes())?;
+    if let Some(source) = &read_from {
+        let said = options.source.is_some()
+            || options.source_mbit.is_some()
+            || options.sign_in.is_some()
+            || options.region.is_some();
+        if said {
+            write_whole(&options.store.join("source"), source.written().as_bytes())?;
         }
     }
     // A version made here at the start, from the folder given, is the
@@ -525,6 +596,7 @@ pub fn start(options: &ServeOptions) -> io::Result<Serving> {
         writers,
         source,
         source_mbit,
+        sign_in: read_from.is_some_and(|source| source.sign_in),
         endpoints,
         watcher,
         _store_lock: store_lock,

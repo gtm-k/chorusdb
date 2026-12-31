@@ -23,7 +23,8 @@
 //!
 //! The files can also stay where they already are, at a web address the
 //! nodes can reach: the swarm then keeps only the lists that describe
-//! them, and nodes read the blocks from that address ([`source`], [`web`]).
+//! them, and nodes read the blocks from that address ([`source`], [`web`]),
+//! signing in if it is a private bucket ([`sign_in`]).
 #![forbid(unsafe_code)]
 
 pub mod disk;
@@ -35,6 +36,7 @@ pub mod publish;
 pub mod publisher;
 pub mod reader;
 pub mod serve;
+pub mod sign_in;
 pub mod source;
 pub mod web;
 pub mod writers;

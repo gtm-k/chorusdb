@@ -45,6 +45,7 @@ use real DuckDB and Polars are Python scripts, each with its own README:
 | `examples/orders22` | The 22 Orders-22 questions, every answer compared, one node killed and restarted, a change published |
 | `examples/load` | CSV, JSON and database tables turned into Parquet and published |
 | `examples/patterns` | file lists and `s3://` patterns from DuckDB and Polars |
+| `examples/private` | files left in a private bucket, behind a small bucket that checks every signature |
 | `python` | the Python helper: join, ask with DuckDB and Polars, pin a version |
 | `benchmarks` | the standard workloads with 1 to 20 clients (`docs/BENCHMARKS.md`) |
 

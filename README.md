@@ -251,9 +251,11 @@ chorusdb index --all --join HOST:7400 --key KEY
 
 Nodes are started as above. `index` reads the files once and copies
 nothing; run it again when files there change. The address may start
-with `http://` or `https://`, and must be readable without signing in:
-private buckets are not supported yet
-([docs/USAGE.md](docs/USAGE.md), section 3).
+with `http://` or `https://`. For a private bucket on Amazon S3, or on a
+store that signs requests the same way, add `--sign-in` to `serve`,
+`index` and `node`: each machine then reads it with its own key, and no
+key is given to the swarm ([docs/USAGE.md](docs/USAGE.md), section 3).
+Mind that a node hands what it has read to anyone who can reach it.
 
 ## What was measured
 
@@ -319,7 +321,7 @@ they read, which is what ChorusDB already passes between nodes.
 | Versioned: a question asked at `/v/<number>/` reads exactly one version, whatever is published meanwhile | A database with transactions. One coordinator orders changes to whole files. |
 | Faster for the second reader than for the first | Faster for a reader alone, or when the data is already next door |
 | Open for reading by anyone who can reach a node | A place for private data (not yet) |
-| Able to sit in front of files you already serve over `http://` or `https://` | Able to read a private bucket yet: it cannot sign in |
+| Able to sit in front of files you already have on a web server or in a bucket, a private one included | A gatekeeper for a private bucket: whoever can reach a node can read what it has fetched |
 | Built on five outside libraries, and what they bring with them: three for cryptography (BLAKE3, Ed25519 and `rustls` for `https://`), one that finds the machine's trusted certificates (`rustls-native-certs`) and one that reads the XML list a bucket answers with (`roxmltree`) | Built on BitTorrent, libp2p, Arrow or Parquet libraries. The format, protocol and cache are its own. |
 
 ## Limits today
@@ -347,10 +349,12 @@ they read, which is what ChorusDB already passes between nodes.
   version was current. A node that joined or restarted later answers
   "this node does not know that version" (an `s3://` pattern finds no
   files there), although the serving machine still holds the blocks.
-- **Files left at a web address must be readable without signing in.**
-  `http://` and `https://` both work; private buckets do not yet.
-  `https://` was tested against servers on one machine (two different
-  TLS implementations), not yet against a cloud provider's bucket.
+- **Buckets were tested on one machine only.** `https://` against two
+  different TLS implementations, and private buckets against an S3 server
+  made by others and against Amazon's published examples. Neither has
+  been run against a cloud provider's bucket yet. Signing in works the
+  way S3 does it and in no other way, and the key must be in the
+  environment or in `~/.aws/credentials`.
 - **You build it from source**, with Rust and a C compiler. There are
   no packages yet.
 - **Linux only so far.** It was built and tested on Linux. macOS is

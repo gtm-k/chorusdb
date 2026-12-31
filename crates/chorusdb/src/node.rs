@@ -10,7 +10,9 @@
 //!
 //! If the swarm leaves its files at a web address, the node learns that
 //! address when it joins and fetches blocks from there instead of from
-//! the origin ([`crate::source`]).
+//! the origin ([`crate::source`]). If that address is a private bucket, the
+//! node signs in there with this machine's own key, and only when it was
+//! started with [`NodeOptions::sign_in`] ([`crate::sign_in`]).
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -31,8 +33,9 @@ use crate::disk::Disk;
 use crate::http::{self, Context, HttpStats, Server};
 use crate::listen_on;
 use crate::reader::Reader;
-use crate::source::{self, Places, SourceStats};
-use crate::web::Address;
+use crate::sign_in::SignIn;
+use crate::source::{self, Note, Places, SourceStats};
+use crate::web::{Address, Site};
 
 /// How a node is set up.
 pub struct NodeOptions {
@@ -56,6 +59,11 @@ pub struct NodeOptions {
     /// swarm when joining (most swarms have none: their origin holds the
     /// blocks).
     pub source: Option<String>,
+    /// Sign in at that address with this machine's own key.
+    pub sign_in: bool,
+    /// The region to sign in for. `None`: as the swarm says, else as the
+    /// address or the environment says.
+    pub region: Option<String>,
 }
 
 impl NodeOptions {
@@ -73,6 +81,8 @@ impl NodeOptions {
             timeout: Duration::from_secs(600),
             sharing: true,
             source: None,
+            sign_in: false,
+            region: None,
         }
     }
 }
@@ -110,15 +120,18 @@ pub struct SourceView {
     pub places: Arc<Places>,
     /// What was fetched there.
     pub stats: Arc<SourceStats>,
+    /// Where the key is kept this machine signs in with, if it does.
+    pub key_from: Option<String>,
 }
 
 fn source_text(view: &SourceView) -> String {
     let stats = &view.stats;
     let mut text = format!(
-        "files are read from: {}\n\
+        "files are read from: {}{}\n\
          bytes fetched from that address (counted with the origin's above): {}\n\
          blocks that address could not supply: {}\n",
         view.address,
+        view.key_from.as_ref().map(|kept| format!(" (signing in with the key from {kept})")).unwrap_or_default(),
         stats.bytes.load(Ordering::Relaxed),
         stats.failed.load(Ordering::Relaxed),
     );
@@ -241,8 +254,60 @@ pub struct RunningNode {
     /// The web address the node reads its blocks from, if the swarm
     /// leaves its files at one.
     pub source: Option<String>,
+    /// Where the key is kept this node signs in with there, if it does.
+    pub key_from: Option<String>,
     door: NodeDoor,
     endpoint: Endpoint,
+}
+
+/// Where the files are read from, if not from the origin: as told, or as
+/// the swarm says. The swarm also says whether to ask the origin before
+/// fetching there (the second value), and whether to sign in.
+fn files_at(options: &NodeOptions) -> io::Result<Option<(Site, bool)>> {
+    let wrong = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+    let note = registry::note(options.join)?.as_deref().and_then(Note::read);
+    let Some(text) = options.source.as_deref().or(note.as_ref().map(|note| note.address.as_str())) else {
+        if options.sign_in {
+            return Err(wrong(
+                "--sign-in is for a swarm whose files stay in a private bucket, and this is none".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let address = Address::parse(text).map_err(|why| wrong(format!("the swarm's files cannot be read: {why}")))?;
+    let note = note.unwrap_or_default();
+    let sign_in = sign_in_at(&address, options.sign_in, options.region.as_deref(), &note, options.source.is_some())
+        .map_err(wrong)?;
+    Ok(Some((Site { address, sign_in }, note.ask_first)))
+}
+
+/// How this machine signs in at `address`, the one `note` names or (`other`)
+/// one that was named here in its place.
+///
+/// Ensures: `Ok(Some(_))` only if `wanted`. The address is the swarm's
+/// choice, the key is this machine's: they are put together only when the
+/// person who started this program said so. If the swarm says its address
+/// needs signing in and nobody said so here, the error tells what to do.
+pub fn sign_in_at(
+    address: &Address,
+    wanted: bool,
+    region: Option<&str>,
+    note: &Note,
+    other: bool,
+) -> Result<Option<Arc<SignIn>>, String> {
+    if !wanted {
+        if note.sign_in && !other {
+            return Err(format!(
+                "the files are in a private bucket, {address}. To read it with this machine's own key, say --sign-in"
+            ));
+        }
+        return match region {
+            Some(_) => Err("--region goes with --sign-in".into()),
+            None => Ok(None),
+        };
+    }
+    let region = region.or(note.region.as_deref().filter(|_| !other));
+    SignIn::from_this_machine(address.name(), region).map(|sign_in| Some(Arc::new(sign_in)))
 }
 
 /// Start a node.
@@ -252,14 +317,7 @@ pub struct RunningNode {
 /// accepting readers. It joins the swarm on its own thread; a reader that
 /// asks before it has heard of a version is told so.
 pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
-    // Where the files are read from, if not from the origin: as told, or
-    // as the swarm says. The swarm also says whether to ask the origin
-    // before fetching there.
-    let note = registry::note(options.join)?.unwrap_or_default();
-    let (said, ask_first) = source::told(&note);
-    let address = options.source.as_deref().or(said).map(Address::parse).transpose().map_err(|why| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("the swarm's files cannot be read: {why}"))
-    })?;
+    let site = files_at(options)?;
 
     let listener = listen_on(options.listen, "--listen HOST:PORT")?;
     let listen = listener.local_addr()?;
@@ -291,9 +349,17 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
     let mut node: Box<dyn Node> = Box::new(client);
     let mut view = None;
     let mut results = None;
-    if let Some(address) = &address {
-        let diverted = source::divert(node, ORIGIN, address, tuning.max_parallel, ask_first);
-        view = Some(SourceView { address: address.to_string(), places: diverted.places, stats: diverted.stats });
+    let (mut source, mut key_from) = (None, None);
+    if let Some((site, ask_first)) = site {
+        source = Some(site.address.to_string());
+        key_from = site.sign_in.as_ref().map(|sign_in| sign_in.key_from());
+        let diverted = source::divert(node, ORIGIN, site, tuning.max_parallel, ask_first);
+        view = Some(SourceView {
+            address: source.clone().unwrap_or_default(),
+            places: diverted.places,
+            stats: diverted.stats,
+            key_from: key_from.clone(),
+        });
         results = Some(diverted.results);
         node = Box::new(diverted.node);
     }
@@ -304,8 +370,7 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
     }
     let door =
         NodeDoor::open_reading(readers, endpoint.door(), report.clone(), format!("node {id}"), options.timeout, view)?;
-    let source = address.map(|address| address.to_string());
-    Ok(RunningNode { id, http: door.addr(), listen, found_in_cache, report, source, door, endpoint })
+    Ok(RunningNode { id, http: door.addr(), listen, found_in_cache, report, source, key_from, door, endpoint })
 }
 
 impl RunningNode {

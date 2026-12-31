@@ -18,6 +18,8 @@ fn serve_options(root: &Path) -> ServeOptions {
         open: false,
         source: None,
         source_mbit: None,
+        sign_in: None,
+        region: None,
     }
 }
 
@@ -73,6 +75,48 @@ fn rejected_source_changes_leave_the_previous_configuration_intact() {
     options.source_mbit = Some(42);
     assert!(start(&options).is_err());
     assert_eq!(fs::read(config).unwrap(), saved);
+}
+
+#[test]
+fn signing_in_is_remembered_for_the_address_it_was_said_for() {
+    let root = Folder::new("store-sign-in", &[]);
+    let mut plain = serve_options(&root.0);
+    plain.folder = None;
+    let config = plain.store.join("source");
+    let bucket = "https://bucket.example/lake/";
+    let start_with = |source: Option<&str>, sign_in: Option<bool>, region: Option<&str>| {
+        let options = ServeOptions {
+            store: plain.store.clone(),
+            source: source.map(str::to_string),
+            sign_in,
+            region: region.map(str::to_string),
+            folder: None,
+            ..serve_options(&root.0)
+        };
+        let serving = start(&options).map_err(|e| e.to_string())?;
+        let sign_in = serving.sign_in;
+        serving.shutdown();
+        Ok::<_, String>((sign_in, fs::read_to_string(&config).unwrap()))
+    };
+    let private = format!("{bucket}\nsign in\nregion eu-west-1\n");
+    assert_eq!(start_with(Some(bucket), Some(true), Some("eu-west-1")).unwrap(), (true, private.clone()));
+    // Said once is enough, with the address named again or not.
+    assert_eq!(start_with(None, None, None).unwrap(), (true, private.clone()));
+    assert_eq!(start_with(Some(bucket), None, None).unwrap(), (true, private.clone()));
+    // What cannot be right is refused and changes nothing.
+    assert!(start_with(None, None, Some("eu west 1")).unwrap_err().contains("region"));
+    assert!(start_with(None, Some(false), Some("eu-west-1")).unwrap_err().contains("goes with --sign-in"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), private);
+    // It does not carry over to another address, and can be taken back.
+    let other = "https://other.example/";
+    assert_eq!(start_with(Some(other), None, None).unwrap(), (false, format!("{other}\n")));
+    assert_eq!(start_with(None, Some(true), None).unwrap(), (true, format!("{other}\nsign in\n")));
+    assert_eq!(start_with(None, Some(false), None).unwrap(), (false, format!("{other}\n")));
+
+    // A store that holds its files itself has no address to sign in at.
+    let own = Folder::new("store-sign-in-own", &[("data/a", vec![1])]);
+    let options = ServeOptions { sign_in: Some(true), ..serve_options(&own.0) };
+    assert!(start(&options).err().unwrap().to_string().contains("this store has none"));
 }
 
 #[test]

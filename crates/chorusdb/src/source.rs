@@ -45,7 +45,7 @@ use chorusdb_net::tcp::Door;
 use chorusdb_net::{LocalRequest, Message, Micros, Net, Node, NodeId, Work, SECOND};
 
 use crate::publish::{cut_stream, listed, Scanned};
-use crate::web::{patiently, Address, Fetcher, WebError};
+use crate::web::{patiently, Fetcher, Site, WebError};
 
 /// Places remembered for one block. (The same bytes can lie at several
 /// places; one is enough, a few make a stale one harmless.)
@@ -209,8 +209,8 @@ fn fetch(fetcher: &mut Fetcher, job: &Job, stats: &SourceStats) -> Option<Arc<[u
     None
 }
 
-fn worker(address: Address, jobs: Arc<Mutex<Receiver<Job>>>, done: Sender<Fetched>, stats: Arc<SourceStats>) {
-    let mut fetcher = Fetcher::new(address);
+fn worker(site: Site, jobs: Arc<Mutex<Receiver<Job>>>, done: Sender<Fetched>, stats: Arc<SourceStats>) {
+    let mut fetcher = Fetcher::new(site);
     loop {
         // The lock is held while waiting: the other workers are busy or
         // wait behind this one, which is the same thing.
@@ -230,23 +230,62 @@ const UNASKED_FOR: Micros = 30 * SECOND;
 /// The line of a swarm's note that tells nodes to ask the origin before
 /// they fetch a block at the web address.
 const ASK_FIRST: &str = "ask first";
+/// The line that tells nodes that the address answers only those who sign
+/// in there, each with a key of its own.
+const SIGN_IN: &str = "sign in";
+/// What the line that names the region to sign in for starts with.
+const REGION: &str = "region ";
 
-/// The note a swarm hands its nodes (`chorusdb_net::registry`): the web
-/// address its files are read from, then lines that say more.
-pub fn note_for(address: &str, ask_first: bool) -> String {
-    match ask_first {
-        true => format!("{address}\n{ASK_FIRST}"),
-        false => address.to_string(),
-    }
+/// What a swarm tells its nodes about where its files are.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Note {
+    /// The web address its files are read from.
+    pub address: String,
+    /// Nodes are to ask the origin before they fetch a block there.
+    pub ask_first: bool,
+    /// The address answers only those who sign in. The note never holds
+    /// what to sign in with.
+    pub sign_in: bool,
+    /// The region to sign in for, if the operator named one.
+    pub region: Option<String>,
 }
 
-/// What a swarm's note says: the web address, as written, and whether
-/// nodes are to ask the origin first. A line this program does not know
-/// is passed over, so that a later one can say more.
-pub fn told(note: &str) -> (Option<&str>, bool) {
-    let mut lines = note.lines().map(str::trim);
-    let address = lines.next().filter(|line| !line.is_empty());
-    (address, lines.any(|line| line == ASK_FIRST))
+impl Note {
+    /// The note as it is handed out (`chorusdb_net::registry`): the
+    /// address, then lines that say more.
+    pub fn written(&self) -> String {
+        let mut text = self.address.clone();
+        if self.ask_first {
+            text.push_str(&format!("\n{ASK_FIRST}"));
+        }
+        if self.sign_in {
+            text.push_str(&format!("\n{SIGN_IN}"));
+        }
+        if let Some(region) = &self.region {
+            text.push_str(&format!("\n{REGION}{region}"));
+        }
+        text
+    }
+
+    /// Read a note. `None` if it names no address. A line this program does
+    /// not know is passed over, so that a later one can say more.
+    pub fn read(text: &str) -> Option<Note> {
+        let mut lines = text.lines().map(str::trim);
+        let address = lines.next().filter(|line| !line.is_empty())?.to_string();
+        let mut note = Note { address, ..Note::default() };
+        for line in lines {
+            match line {
+                ASK_FIRST => note.ask_first = true,
+                SIGN_IN => note.sign_in = true,
+                _ => {
+                    if let Some(region) = line.strip_prefix(REGION) {
+                        note.region = Some(region.trim().to_string());
+                    }
+                }
+            }
+        }
+        Some(note)
+    }
 }
 
 /// A node whose requests to the origin for blocks of files go to a web
@@ -473,21 +512,28 @@ pub struct Diverted {
     pub results: Results,
 }
 
-/// Make `inner` fetch blocks of files from `address` instead of from
+/// Make `inner` fetch blocks of files from `site` instead of from
 /// `origin`, with up to `streams` requests there at a time. With
 /// `ask_first`, the origin is asked before a block is fetched that the
 /// node could also wait for from another node ([`ViaSource`]).
 ///
 /// Ensures: the node inside is handed a block "from the origin" only if
 /// its bytes hash to the name asked for.
-pub fn divert(inner: Box<dyn Node>, origin: NodeId, address: &Address, streams: usize, ask_first: bool) -> Diverted {
+pub fn divert(
+    inner: Box<dyn Node>,
+    origin: NodeId,
+    site: impl Into<Site>,
+    streams: usize,
+    ask_first: bool,
+) -> Diverted {
+    let site = site.into();
     let (jobs, queue) = mpsc::channel();
     let (done, results) = mpsc::channel();
     let queue = Arc::new(Mutex::new(queue));
     let stats = Arc::new(SourceStats::default());
     for _ in 0..streams.max(1) {
-        let (address, queue, done, stats) = (address.clone(), queue.clone(), done.clone(), stats.clone());
-        thread::spawn(move || worker(address, queue, done, stats));
+        let (site, queue, done, stats) = (site.clone(), queue.clone(), done.clone(), stats.clone());
+        thread::spawn(move || worker(site, queue, done, stats));
     }
     let places = Arc::new(Places::default());
     Diverted {
@@ -527,7 +573,7 @@ fn list_of(fetcher: &mut Fetcher, path: &str, expected: Option<u64>, block_size:
     Ok(list)
 }
 
-/// Read each of the files at `paths` below `address` once, and work out
+/// Read each of the files at `paths` below the address of `site` once, and work out
 /// the lists that describe them: what `chorusdb index` sends to a swarm.
 /// `seen` is told each file's path and length as it is done.
 ///
@@ -539,22 +585,24 @@ fn list_of(fetcher: &mut Fetcher, path: &str, expected: Option<u64>, block_size:
 /// names the blocks of the bytes the address sent for that path, in
 /// order. It holds no blocks ([`listed`]).
 pub fn scan(
-    address: &Address,
+    site: impl Into<Site>,
     paths: &[String],
     block_size: u32,
     seen: &(dyn Fn(&str, u64) + Sync),
 ) -> Result<Scanned, String> {
-    scan_index(address, paths.iter().map(|path| (path.clone(), None)).collect(), block_size, seen)
+    scan_index(site, paths.iter().map(|path| (path.clone(), None)).collect(), block_size, seen)
 }
 
 /// As [`scan`], checking the file lengths where a bucket listed them.
 /// A changed or incomplete file stops the index before publication.
 pub fn scan_index(
-    address: &Address,
+    site: impl Into<Site>,
     files: Vec<(String, Option<u64>)>,
     block_size: u32,
     seen: &(dyn Fn(&str, u64) + Sync),
 ) -> Result<Scanned, String> {
+    let site = site.into();
+    let address = &site.address;
     crate::publish::check_catalog_size(files.iter().map(|(path, _)| path.as_str())).map_err(|e| e.to_string())?;
     for (path, size) in &files {
         if let Some(len) = size {
@@ -567,7 +615,7 @@ pub fn scan_index(
     thread::scope(|scope| {
         for _ in 0..INDEX_STREAMS.min(files.len()) {
             scope.spawn(|| {
-                let mut fetcher = Fetcher::new(address.clone());
+                let mut fetcher = Fetcher::new(site.clone());
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     if i >= files.len() || failure.lock().unwrap().is_some() {
@@ -606,6 +654,7 @@ pub(crate) mod tests {
     use chorusdb_core::VerifiedBlob;
 
     use super::*;
+    use crate::web::Address;
 
     /// Serves `files` over HTTP, with ranges, until the test ends. Counts
     /// requests.
@@ -965,11 +1014,19 @@ pub(crate) mod tests {
         net.now = UNASKED_FOR;
         ask(&mut node, &mut net, Message::GetIfIdle { name: first });
         assert_eq!(net.sent.pop(), Some((ORIGIN, Message::GetIfIdle { name: first })));
+    }
 
-        // The note that tells a node all this.
-        assert_eq!(told(&note_for("http://h/f/", true)), (Some("http://h/f/"), true));
-        assert_eq!(told(&note_for("http://h/f/", false)), (Some("http://h/f/"), false));
-        assert_eq!(told("http://h/f/\nsomething new\nask first\n"), (Some("http://h/f/"), true));
-        assert_eq!(told(""), (None, false));
+    #[test]
+    fn a_note_says_what_it_was_given_and_passes_over_what_it_does_not_know() {
+        let plain = Note { address: "http://h/f/".into(), ..Note::default() };
+        assert_eq!(plain.written(), "http://h/f/");
+        let private = Note { sign_in: true, region: Some("eu-west-1".into()), ..plain.clone() };
+        let all = Note { ask_first: true, ..private.clone() };
+        for note in [&plain, &private, &all] {
+            assert_eq!(Note::read(&note.written()).as_ref(), Some(note));
+        }
+        let later = Note::read("http://h/f/\nsomething new\nask first\n").unwrap();
+        assert_eq!(later, Note { ask_first: true, ..plain });
+        assert_eq!(Note::read(""), None);
     }
 }

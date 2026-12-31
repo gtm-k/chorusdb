@@ -22,6 +22,14 @@ const CHORUSDB: &str = env!("CARGO_BIN_EXE_chorusdb");
 /// The program cuts files into blocks of this size.
 const MIB: usize = 1 << 20;
 
+/// `command`, without any key to a bucket that whoever runs these tests has.
+fn clean(command: &mut Command) -> &mut Command {
+    for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("AWS_")) {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// A running `chorusdb` program. Killed when dropped.
 struct Program {
     child: Child,
@@ -37,8 +45,7 @@ impl Program {
 
     /// The same, with these environment variables set for it.
     fn start_with(args: &[&str], env: &[(&str, &str)]) -> Program {
-        let mut child = Command::new(CHORUSDB)
-            .args(args)
+        let mut child = clean(Command::new(CHORUSDB).args(args))
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .spawn()
@@ -102,7 +109,8 @@ fn run(args: &[&str]) -> (bool, String) {
 
 /// The same, with these environment variables set for it.
 fn run_with(args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
-    let out = Command::new(CHORUSDB).args(args).env("HOME", "/nonexistent").envs(env.iter().copied()).output().unwrap();
+    let mut command = Command::new(CHORUSDB);
+    let out = clean(command.args(args)).env("HOME", "/nonexistent").envs(env.iter().copied()).output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
 }
 
@@ -757,6 +765,12 @@ struct Web {
     files: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     /// Bytes of files sent so far.
     sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// If the bucket is private: the id of the key that opens it. Whether a
+    /// signature is right is not looked at here (the tests of `sign_in` and
+    /// `examples/private/check.py` do that), only whose it says it is.
+    opens: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The head of every request so far.
+    heads: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 impl Web {
@@ -774,11 +788,15 @@ impl Web {
         let held = files.iter().map(|(key, bytes)| (key.to_string(), bytes.clone())).collect();
         let files = std::sync::Arc::new(std::sync::Mutex::new(held));
         let sent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (opens, heads) = (std::sync::Arc::default(), std::sync::Arc::default());
         let (shared, count) = (files.clone(), sent.clone());
+        let web = Web { addr, files, sent, opens, heads };
+        let (opens, heads) = (web.opens.clone(), web.heads.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let (shared, count) = (shared.clone(), count.clone());
+                let (opens, heads) = (opens.clone(), heads.clone());
                 let stream: Box<dyn Duplex> = match &tls {
                     Some(how) => {
                         let session = rustls::ServerConnection::new(how.clone()).unwrap();
@@ -789,10 +807,11 @@ impl Web {
                 thread::spawn(move || {
                     let mut input = BufReader::new(stream);
                     loop {
-                        let (mut first, mut range) = (String::new(), None);
+                        let (mut first, mut range, mut signed_by) = (String::new(), None, None);
                         if input.read_line(&mut first).unwrap_or(0) == 0 {
                             return;
                         }
+                        heads.lock().unwrap().push_str(&first);
                         loop {
                             let mut line = String::new();
                             if input.read_line(&mut line).unwrap_or(0) == 0 {
@@ -801,6 +820,10 @@ impl Web {
                             if line == "\r\n" {
                                 break;
                             }
+                            heads.lock().unwrap().push_str(&line);
+                            if let Some(by) = line.strip_prefix("Authorization: AWS4-HMAC-SHA256 Credential=") {
+                                signed_by = by.split('/').next().map(str::to_string);
+                            }
                             if let Some(value) = line.strip_prefix("Range: bytes=") {
                                 let (a, b) = value.trim().split_once('-').unwrap();
                                 range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
@@ -808,7 +831,13 @@ impl Web {
                         }
                         let target = first.split(' ').nth(1).unwrap_or("");
                         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                        let answer = if query.contains("list-type=2") {
+                        let wanted = opens.lock().unwrap().clone();
+                        let answer = if wanted.is_some() && wanted != signed_by {
+                            let why = if signed_by.is_some() { "InvalidAccessKeyId" } else { "AccessDenied" };
+                            let body = format!("<Error><Code>{why}</Code><Message>no</Message></Error>");
+                            format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                                .into_bytes()
+                        } else if query.contains("list-type=2") {
                             Web::list(&shared.lock().unwrap(), path, query)
                         } else {
                             thread::sleep(Duration::from_millis(40));
@@ -850,7 +879,7 @@ impl Web {
                 });
             }
         });
-        Web { addr, files, sent }
+        web
     }
 
     fn unescape(text: &str) -> String {
@@ -1055,6 +1084,9 @@ fn files_left_at_a_web_address_are_indexed_and_read_through_nodes() {
     let says = serving.fact("that address is taken to send 80 megabits a second");
     assert!(says.contains("nodes ask here"), "{:?}", serving.facts);
     assert_eq!(fs::read_to_string(store.0.join("source")).unwrap(), format!("{source}/\nmbit 80\n"));
+    // What nodes are told about asking is not mixed into what people are told.
+    let (ok, said) = chorusdb(&serving, &["add", path(&data.0.join("local.bin"))]);
+    assert!(!ok && said.contains(&format!("reads its files from {source}/ and keeps")), "{said}");
     let fourth = node(&serving, None);
     let before = status(fourth.http(), "bytes fetched from that address (counted with the origin's above)");
     assert_serves(fourth.http(), "/latest/", &[("late.bin", changed.clone()), files[3].clone()]);
@@ -1078,6 +1110,93 @@ fn files_left_at_a_web_address_are_indexed_and_read_through_nodes() {
     {
         let (ok, said) = run(&["serve", "--store", path(&other.0), "--listen", "127.0.0.1:0", "--source", address]);
         assert!(!ok && said.contains(says), "{address}: {said}");
+    }
+}
+
+#[test]
+fn a_private_bucket_is_read_by_machines_that_have_a_key_and_no_key_leaves_them() {
+    const SECRET: &str = "keep-this-on-your-machine";
+    let files = three_files();
+    let held: Vec<(String, Vec<u8>)> =
+        files.iter().map(|(path, bytes)| (format!("tables/{path}"), bytes.clone())).collect();
+    let held: Vec<(&str, Vec<u8>)> = held.iter().map(|(key, bytes)| (key.as_str(), bytes.clone())).collect();
+    let web = Web::start(&held);
+    *web.opens.lock().unwrap() = Some("first-key".into());
+    let (source, bucket) = (format!("http://{}/lake/tables/", web.addr), format!("http://{}/lake", web.addr));
+
+    // The serving side needs no key: it says that one is needed.
+    let store = Folder::new("sp-private-store", &[]);
+    fs::write(store.0.join("writers"), format!("{}  the tests\n", test_writer().1)).unwrap();
+    let serve = ["serve", "--store", path(&store.0), "--listen", "127.0.0.1:0", "--source", &source, "--sign-in"];
+    let serving = Program::start(&[&serve[..], &["--region", "eu-west-1"]].concat());
+    assert!(serving.fact("that address is a private bucket").contains("a key of its own"), "{:?}", serving.facts);
+    let join = ["--join", serving.fact("join"), "--key", serving.fact("key")];
+    let index = [&["index", "--all", "--bucket", &bucket, "--writer-key", path(&test_writer().0)], &join[..]].concat();
+    let index_signed = [&index[..], &["--sign-in"]].concat();
+    let node = [&["node", "--http", "127.0.0.1:0"], &join[..]].concat();
+    let node_signed = [&node[..], &["--sign-in"]].concat();
+
+    // This machine's key is used only if the person at it says so, and
+    // what is missing is said before anything is asked of the bucket.
+    let by_env = [("AWS_ACCESS_KEY_ID", "first-key"), ("AWS_SECRET_ACCESS_KEY", SECRET)];
+    for command in [&index, &node] {
+        let (ok, said) = run_with(command, &by_env);
+        assert!(!ok && said.contains("private bucket") && said.contains("--sign-in"), "{said}");
+    }
+    for command in [&index_signed, &node_signed] {
+        let (ok, said) = run(command);
+        assert!(!ok && said.contains("no key to sign in with") && said.contains("AWS_ACCESS_KEY_ID"), "{said}");
+    }
+    assert_eq!(*web.heads.lock().unwrap(), "");
+    let (ok, said) = run_with(&index_signed, &[("AWS_ACCESS_KEY_ID", "another"), by_env[1]]);
+    assert!(!ok && said.contains("does not know this machine's key") && !said.contains("Name the files"), "{said}");
+
+    // With the right key the files are indexed and read, and the second
+    // node takes most of them from the first.
+    let (ok, said) = run_with(&index_signed, &by_env);
+    assert!(ok && said.contains("indexed as version 2"), "{said}");
+    let keys = Folder::new("sp-private-keys", &[]);
+    let key_file = keys.0.join("credentials");
+    let write_key = |id: &str| {
+        let text = format!("[default]\naws_access_key_id = {id}\naws_secret_access_key = {SECRET}\n");
+        fs::write(&key_file, text).unwrap();
+    };
+    write_key("first-key");
+    let by_file = [("AWS_SHARED_CREDENTIALS_FILE", path(&key_file))];
+    let first = Program::start_with(&node_signed, &by_file);
+    assert!(first.fact("signing in with the key from").contains(path(&key_file)), "{:?}", first.facts);
+    assert_serves(first.http(), "/latest/", &files);
+    let second = Program::start_with(&node_signed, &by_env);
+    assert_eq!(second.fact("signing in with the key from"), "the environment");
+    assert_serves(second.http(), "/latest/", &files);
+    assert!(status(second.http(), "bytes fetched from other nodes") >= 4 * MIB as u64);
+
+    // The bucket's owner takes the key back. A node keeps what it has and
+    // says why it cannot read on; a new key put in the file is used by the
+    // running node.
+    web.put("tables/late.bin", &content(8, MIB));
+    let named = [&["index", "late.bin", "--sign-in", "--writer-key", path(&test_writer().0)], &join[..]].concat();
+    let (ok, said) = run_with(&named, &by_env);
+    assert!(ok && said.contains("indexed as version 3"), "{said}");
+    *web.opens.lock().unwrap() = Some("second-key".into());
+    let answer = http(first.http(), "GET", "/latest/late.bin", &[]);
+    let why = String::from_utf8_lossy(&answer.body).into_owned();
+    assert!(answer.status == 503 && why.contains("does not know this machine's key"), "{} {why}", answer.status);
+    assert_serves(first.http(), "/latest/", &files);
+    write_key("second-key");
+    assert_serves(first.http(), "/latest/", &[("late.bin", content(8, MIB))]);
+
+    // Every request was signed, for the region the swarm named, and the
+    // secret is in none of them, nor in anything the swarm keeps or shows.
+    let heads = web.heads.lock().unwrap().clone();
+    let count = |what: &str| heads.matches(what).count();
+    assert!(count("GET ") > 10);
+    assert_eq!(count("GET "), count("/eu-west-1/s3/aws4_request,"), "{heads}");
+    let page = String::from_utf8(http(first.http(), "GET", "/", &[]).body).unwrap();
+    let kept = fs::read_to_string(store.0.join("source")).unwrap();
+    assert_eq!(kept, format!("{source}\nsign in\nregion eu-west-1\n"));
+    for text in [heads, page, kept, format!("{:?} {:?}", serving.facts, first.facts)] {
+        assert!(!text.contains(SECRET), "{text}");
     }
 }
 

@@ -638,8 +638,12 @@ elsewhere use an established library.
 - **Status: built for `http://` and `https://`.** Measured over
   `http://` (`BENCHMARKS.md` 3.7). `https://` is tested against two
   servers on one machine, built on two TLS libraries, and not yet
-  against a cloud provider's bucket. Buckets that want a signed request
-  (private ones) are not supported.
+  against a cloud provider's bucket.
+- **Built since (2026-12-31, with the owner's word): private buckets.**
+  A node can sign its requests the way S3 asks (7.8). What this gives up
+  is not a reader's guarantee but the bucket owner's: C12 leaves reading
+  open, so whoever can reach a node can read what it fetched, with or
+  without a key to the bucket.
 
 ---
 
@@ -836,8 +840,8 @@ The brief's three, plus the ones it implies (marked +).
 | writer → origin | `Check{names}` → `Lacking{names}` + | tiny | `chorusdb publish`: which blocks does the origin not hold yet? Only those are sent |
 | writer → origin | `Get{catalog of the current version}` (the ordinary block request) | small | `chorusdb add`, `replace`, `rm`, `ls`: a change to named files is made on the current list of files, which the writer does not have |
 | node → serving program | register `port` → `id`; resolve `id` → address + | tiny | the address book (C12). Not a node message: a separate, fixed-format exchange on the coordinator's port |
-| node → serving program | note → a short text + | tiny | the web address a swarm's files are read from, if they stay at one (C14). Same exchange as the address book |
-| node → web address | HTTP `GET` with `Range: bytes=a-b` → those bytes + | bulk | C14 only: a block of a file, fetched where the file already lies instead of from the origin |
+| node → serving program | note → a short text + | tiny | the web address a swarm's files are read from, if they stay at one (C14), and whether to ask first and to sign in there. Same exchange as the address book |
+| node → web address | HTTP `GET` with `Range: bytes=a-b` → those bytes + | bulk | C14 only: a block of a file, fetched where the file already lies instead of from the origin. Signed, if it is a private bucket (7.8) |
 | indexer → web address | HTTP `GET` of a whole file; a list request in the form S3 uses + | bulk | C14 only: `chorusdb index` reads each file once to work out its list of blocks |
 | node → origin | `GetIfIdle` for a block of a file → `Busy`, or `Missing` ("not here: fetch it at the address") + | tiny | C14 only, and only where the operator said what the address can send: the origin counts what nodes fetch there and answers "busy" in the address's stead. No new message: the two answers already existed |
 
@@ -1159,6 +1163,21 @@ is what differs.
   `SSL_CERT_FILE` names. There is no option to skip the check, and a
   server that fails it is sent no request. Such a failure is not tried
   again: it will not pass a moment later.
+- **A private bucket is read with each machine's own key**
+  (`chorusdb::sign_in`). The key cannot travel with the address, which
+  the serving program hands to anyone who asks. So the note says only
+  that signing in is needed, and for which region; a node that knows
+  nothing of these lines passes over them. The node takes the key from
+  where S3 tools keep it, and only if it was started with `--sign-in`:
+  the address is the swarm's choice, the key is the machine's, and the
+  person at the machine puts the two together. Each request is signed on
+  its own (AWS Signature Version 4: the path, the query, the host, the
+  range and the time) and sent in exactly the spelling that was signed.
+  A key kept in a file is read again for every request, a few
+  microseconds beside a block of 1 MiB, so a renewed one is used at once.
+  SHA-256 and HMAC come from the TLS library through its public
+  interface, so this brought no new dependency. A refusal that is about
+  the key is not tried again, and is told in the bucket's own word.
 - **A node that cannot read the address still reads from other nodes.**
   One machine may not trust a certificate, or have no route to the
   address, while its neighbours do. So when the origin's answer for a

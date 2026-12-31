@@ -8,6 +8,23 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+
+- **Read files that stay in a private bucket.** With `--sign-in` on
+  `serve`, `index` and `node`, a swarm can sit in front of a bucket on
+  Amazon S3, or on a store that signs requests the same way. Each machine
+  signs in with its own key, from the environment or
+  `~/.aws/credentials`; the swarm never sees one. Reading from a node
+  stays open: whoever can reach a node can read what it fetched, with or
+  without a key to the bucket. Tested against an S3 server on one machine,
+  not yet against a cloud provider. From Python: `join(..., sign_in=True)`.
+
+### Fixed
+
+- `publish`, `add` and `replace` on a swarm whose files stay at a web
+  address name that address on one line. With `--source-mbit`, the message
+  used to have a stray line in it.
+
 ## [0.1.0] - 2026-12-20
 
 The first release, as an experimental research preview. It has been run

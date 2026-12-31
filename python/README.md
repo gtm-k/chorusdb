@@ -52,6 +52,7 @@ con.sql(f"SELECT count(*) FROM '{fixed.s3('orders/*/*.parquet')}'")
 | Call | What it gives |
 |---|---|
 | `chorusdb.join(address, key, cache=..., cache_mb=...)` | Starts a node on this machine and waits until it answers |
+| `chorusdb.join(..., sign_in=True)` | The same, for a swarm whose files stay in a private bucket: the node reads it with this machine's own key |
 | `chorusdb.local(folder, nodes=2)` | An origin and nodes in one program, to try it |
 | `chorusdb.attach("127.0.0.1:7979")` | A node that is already running |
 | `swarm.duckdb()` | A DuckDB connection that finds the swarm under `s3://latest/` and `s3://v/<version>/` |

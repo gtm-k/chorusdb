@@ -22,7 +22,7 @@ files, let DuckDB or Polars ask" (`DESIGN.md`, C7).
 |---|---|---|
 | **Loading** | A loader that turns CSV, JSON and Parquet files and database tables into sorted Parquet files (`examples/load/load.py`; it uses DuckDB to do the reading). Tested with CSV and SQLite. | Postgres and MySQL are wired in the same way but were not tested here (no such server on this machine). Loading on a schedule. |
 | **Starting it** | `chorusdb serve` (origin and coordinator, everything kept in a folder), `chorusdb node` (one per reading machine, cache in a folder if you want), `chorusdb local` (everything in one program, to try it). | An installer or packages: today you build it from source with `cargo build --release`. Machines far apart. |
-| **Files that stay where they are** | `chorusdb serve --source https://host/folder/` (or `http://`): the files stay on the web server or in the bucket they are already in. `chorusdb index` reads them once and makes a version; nodes fetch blocks from that address and from each other. No second copy (section 3). | Buckets that want a signed request (private ones). Reaching the address through a proxy. A run against a cloud provider's bucket: `https://` was tested against servers on one machine. |
+| **Files that stay where they are** | `chorusdb serve --source https://host/folder/` (or `http://`): the files stay on the web server or in the bucket they are already in. `chorusdb index` reads them once and makes a version; nodes fetch blocks from that address and from each other. No second copy. Private buckets, with `--sign-in`: each machine uses its own key (section 3). | Signing in any other way than S3 does (Azure's own way, for one), or with a key that a cloud machine gets from its provider. Reaching the address through a proxy. A run against a cloud provider's bucket: `https://` and private buckets were tested against servers on one machine. |
 | **Who may change it** | Only writers the operator has allowed. Each writer has a key of its own (`chorusdb keygen`) and signs everything it sends; the operator keeps the list (`chorusdb allow`, `deny`, `writers`). A stranger can change nothing and store nothing (section 3). | Private data: **reading is open** to anyone who can reach a node or the serving machine. Rights per file or per folder: an allowed writer may change any file. |
 | **Asking** | Any SQL DuckDB can run, and Polars data frames, against the address of your node. Joins across many tables work. A node lists its files, also the way an S3 bucket does, so patterns like `s3://latest/sales/*.parquet` work. | See section 4: nothing is missing for a person who runs DuckDB or Polars. What is missing is a way in for tools that cannot use them. |
 | **Changing** | `chorusdb publish <folder>`: the folder becomes the next version while nodes keep running. `chorusdb add`, `replace` and `rm`: change single files without having the others; `chorusdb ls` lists the current version; `--dry-run` shows what would change and be sent. Only blocks the origin lacks are sent. A node keeps answering for each version it has read. Writers at the same moment do not undo each other. | Changing a row with SQL. Writing from DuckDB or Polars straight into the swarm. Removing old versions. Reading an old version on a node that never read it. See section 5. |
@@ -203,8 +203,8 @@ What you should know:
 - **Every reading machine must reach the address directly.** A proxy
   (`HTTPS_PROXY`) is not used. A node that cannot reach the address
   still reads the blocks other nodes hold.
-- **Only files anyone may read.** A bucket that wants a signed request
-  or a password is not supported.
+- **A bucket that is not open to everyone** needs `--sign-in`: see
+  "Private buckets" below.
 - **How far `https://` was tested:** against two servers on one machine,
   built on two different TLS libraries (`rustls` and OpenSSL), with
   TLS 1.3 and 1.2. Not yet against a cloud provider's bucket.
@@ -243,6 +243,63 @@ What you should know:
 
 Measured: `BENCHMARKS.md` 3.7. Why it is built this way and what it
 gives up: `DESIGN.md` C14.
+
+### Private buckets
+
+A bucket that wants its requests signed is read the same way, with
+`--sign-in` on each command that reads it. This works for Amazon S3 and
+for stores that take the same signatures.
+
+```bash
+# the machine that is always on: says that signing in is needed; it has no key itself
+chorusdb serve --store /var/lib/chorusdb --source https://BUCKET.s3.eu-west-1.amazonaws.com/warehouse/ --sign-in
+
+# on the machine that indexes, and on each reading machine: its own key to the bucket
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+
+chorusdb index --all --bucket https://BUCKET.s3.eu-west-1.amazonaws.com/ --sign-in --join 10.0.0.5:7400 --key <key>
+chorusdb node --sign-in --join 10.0.0.5:7400 --key <key> --cache ~/.chorusdb-cache
+```
+
+- **The bucket's rules end at the node.** What a node has fetched, it
+  hands to anyone who can reach it, like everything in ChorusDB. Someone
+  without a key to the bucket can read those files from a node. Run such
+  a swarm only where everybody who can reach it may see the files.
+- **Give it a key that can only read**, and only this folder. Nodes need
+  to get objects; `index --all` also needs to list them.
+- **Where the key is looked for:** `AWS_ACCESS_KEY_ID` and
+  `AWS_SECRET_ACCESS_KEY` (with `AWS_SESSION_TOKEN` if the key runs out),
+  else `~/.aws/credentials`. `AWS_SHARED_CREDENTIALS_FILE` names another
+  file and `AWS_PROFILE` a part of it other than `default`.
+- **No key is sent to the swarm.** Each machine signs its own requests.
+  The secret half does not go to the bucket either, only signatures made
+  with it.
+- **A key that runs out** should be kept in the file, not in the
+  environment. The file is read again for every request, so a running
+  node uses a new key as soon as another tool has put it there.
+- **The region** is read from an Amazon address, else from `AWS_REGION`,
+  else it is `us-east-1`. `--region` names it: on `serve` for all nodes,
+  on `node` and `index` for that one.
+- **A node signs in where the swarm says the files are.** To make sure a
+  machine's key is used at one address and no other, name the address on
+  that machine too: `chorusdb node --source URL --sign-in …`.
+- **What does not work:** single sign-on, a key the provider gives to a
+  cloud machine by itself, and Azure's own way of signing.
+- **When it is refused,** the message says why in words, with the
+  bucket's own term: a key it does not know, a wrong secret, a key that
+  has run out, the wrong region, a clock that is off.
+- The store remembers `--sign-in` for the address it was said for.
+  `--no-sign-in` takes it back.
+
+From Python: `chorusdb.join(..., sign_in=True)`.
+
+How far it was tested: the signatures match the examples in Amazon's
+documents and those of Amazon's Python library, and files were indexed
+and read with DuckDB through nodes from an S3 server that others wrote
+(Versity S3 Gateway 1.12.0). It has not been run against Amazon S3 or
+another provider yet. `examples/private/check.py` runs the whole of it on
+your machine against a small bucket that checks every signature.
 
 ---
 

@@ -177,7 +177,8 @@ def _keep(proc, http):
     return swarm
 
 
-def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing=True, program=None):
+def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing=True, sign_in=False,
+         region=None, program=None):
     """Start a node on this machine that joins the swarm at `address`.
 
     address   HOST:PORT, the `join:` line that `chorusdb serve` prints
@@ -185,6 +186,9 @@ def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing
     cache     a folder to keep fetched blocks in between runs (default: in memory, gone when the node stops)
     cache_mb  how much the node may keep
     http      where the node answers readers; port 0 picks a free one
+    sign_in   for a swarm whose files stay in a private bucket: let the node read it with this
+              machine's own key (from AWS_ACCESS_KEY_ID and its like, or ~/.aws/credentials)
+    region    the region to sign in for, if the address and the swarm do not say it
     """
     args = [_program(program), "node", "--join", address, "--key", key, "--http", http]
     if cache:
@@ -194,6 +198,10 @@ def join(address, key, *, cache=None, cache_mb=None, http="127.0.0.1:0", sharing
         args += ["--cache-mb", str(cache_mb)]
     if not sharing:
         args += ["--no-sharing"]
+    if sign_in:
+        args += ["--sign-in"]
+    if region:
+        args += ["--region", region]
     proc, facts, _ = _start(args)
     return _keep(proc, facts["http"])
 

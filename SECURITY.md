@@ -12,6 +12,7 @@ you trust.
 | Can anyone make my node follow a version the serving program did not sign? | **No.** The current version is a small record signed with the swarm's key, and a node never goes back to an older one. |
 | Can a stranger change the data? | **No**, unless the operator starts `chorusdb serve --open`. Every change must be signed by a writer the operator allowed. |
 | Can a stranger read the data? | **Yes**, if they can reach a node or the serving program. Reading has no logins. |
+| Does a private bucket stay private behind a swarm? | **No.** Whoever can reach a node can read what that node fetched, with or without a key to the bucket. The keys themselves stay on each machine (section 3). |
 | Is anything encrypted on the network? | **Almost nothing.** Only a node's reads from an `https://` address the files were left at (section 3). Between ChorusDB's own programs, and between a node and DuckDB, nothing is. |
 | Can a misbehaving node waste other nodes' time? | **Yes.** It cannot make them wrong, only slower. |
 
@@ -176,7 +177,7 @@ What is different:
   be made to send requests to an address of that program's choosing.
   The requests are plain `GET`s for files, and nothing the node holds is
   sent with them. A node's own `--source` overrides the address it is
-  told.
+  told. (For a node that signs in, see "Private buckets" below.)
 - **The version is signed when the lists are there, not the blocks.**
   With an origin of its own, a version is signed only once the origin
   holds every block. Here nobody checks the files again after indexing,
@@ -186,6 +187,37 @@ What is different:
   fetching when it is not, and other nodes are then told "busy" and wait
   for a neighbour. They lose time, as with any node that does not
   deliver. A node that has nowhere else to get a block is never refused.
+
+### Private buckets (`--sign-in`)
+
+The files can be in a bucket that answers only signed requests. What
+that protects, and what it does not:
+
+- **The bucket no longer decides who reads.** Every node hands the
+  blocks it holds to whoever asks, and so does everything else in this
+  section. A person without a key to the bucket can read from a node
+  what the node has read. Use this only where everyone who can reach
+  the swarm may see the files.
+- **Keys stay on the machine they belong to.** The swarm tells its nodes
+  that signing in is needed, and the region, and nothing else. The
+  serving program has no key, asks for none, and stores none. A node
+  shows where its key is kept (the environment, or which file), never
+  the key.
+- **The secret half of a key is never sent.** A request carries the id
+  and a signature made with the secret. The signature is for that
+  request to that host, and a store accepts it for some minutes. A key
+  that runs out comes with a session token, and that token is sent. Over
+  `http://`, someone on the path can see the id, the token and the files.
+- **A machine's key is used only where its owner said so.** Without
+  `--sign-in`, a node or `index` that is told to sign in stops and says
+  so. With it, the key is used at the address the serving program names,
+  so a dishonest one could have a node ask another bucket that the same
+  key opens. It would not get those files: it would have to know their
+  hashes already for the node to accept and pass on a block. `--source`
+  together with `--sign-in` fixes the address on the node's side.
+  A key that can read this one folder and nothing else is better still.
+- **Signed requests are not redirected.** If the server points
+  elsewhere, the request ends there with a message.
 
 ## 4. Where the keys are
 
@@ -207,6 +239,11 @@ TLS, used only to read files left at an `https://` address, is the crate
 list of trusted certificate authorities is read by
 `rustls-native-certs`. These are in the program `chorusdb` only. The
 checking code (`chorusdb-core`) uses none of them.
+
+Requests to a private bucket are signed with HMAC-SHA-256 as Amazon
+describes it ("AWS Signature Version 4"). The hashing is AWS-LC's,
+reached through `rustls`; what is written here is the text that is
+hashed.
 
 There is no other cryptography in the project.
 

@@ -70,6 +70,8 @@ jobs:
         run: python3 examples/load/check.py --chorusdb target/release/chorusdb
       - name: File lists and s3:// patterns
         run: python3 examples/patterns/check.py --chorusdb target/release/chorusdb
+      - name: A private bucket that checks every signature
+        run: python3 examples/private/check.py --chorusdb target/release/chorusdb
       - name: The Python helper
         run: python3 python/check.py --chorusdb target/release/chorusdb
       - name: The Python helper installs the way the README says
