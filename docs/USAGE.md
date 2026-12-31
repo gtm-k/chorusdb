@@ -629,6 +629,8 @@ What you should know:
   reached").
 - **Up to half of what the node may keep** in one command (`--cache-mb`,
   1024 unless said otherwise: 512 MiB).
+- **Files, and nothing from a store.** The folder of `chorusdb serve` holds
+  the swarm's key. What lies in it is refused, also through a link.
 - **From this machine only.** A node takes files from programs that run
   where it runs, whatever address it answers on (`SECURITY.md`).
 - A node started with `--no-sharing` takes none.

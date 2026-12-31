@@ -9,12 +9,74 @@ that a pinned version stays put when a new one is published, and that a
 file handed to one node is read through the other.
 Needs the `duckdb` and `polars` Python packages.
 """
-import argparse, http.client, os, socket, subprocess, sys, tempfile, time, urllib.request
+import argparse, http.client, http.server, os, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import chorusdb  # noqa: E402
 import duckdb  # noqa: E402
+
+
+def what_is_handed_over(tmp, program):
+    """Try to hand over what must not be, and one file that may be, from Python and with `chorusdb hand`.
+
+    Returns what became of each, as (what, from Python, by the program), and the bodies that were sent.
+    """
+    sent = []
+
+    class Door(http.server.BaseHTTPRequestHandler):
+        """Answers like a node that takes everything."""
+        protocol_version = "HTTP/1.1"
+
+        def say(self, code, text):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+        def do_GET(self):
+            self.say(200, f"swarm: {'ab' * 32}\ntakes: 1000000\n")
+
+        def do_PUT(self):
+            sent.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.say(201, "/file/taken\n")
+
+        def log_message(self, *_):
+            pass
+
+    def write(path, text=""):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    write(f"{tmp}/kept/.chorusdb-store")
+    for part in ("key", "head", "blocks/ab/block"):   # a store from before there was a marker
+        write(f"{tmp}/old/{part}")
+    tries = ["kept", "old/key", "pipe", "nothing"]
+    for store in ("kept", "old"):
+        write(f"{tmp}/{store}/in/it/data", "not for others")
+        os.symlink(f"{tmp}/{store}/in/it/data", f"{tmp}/link to a file in {store}")
+        os.symlink(f"{tmp}/{store}/in", f"{tmp}/link into {store}")
+        tries += [f"{store}/in/it/data", f"link to a file in {store}", f"link into {store}/it/data"]
+    os.mkfifo(f"{tmp}/pipe")
+    write(f"{tmp}/beside/key", "an ordinary file")    # only the name of one that a store has
+    tries.append("beside/key")
+
+    door = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Door)
+    threading.Thread(target=door.serve_forever, daemon=True).start()
+    at, became = f"127.0.0.1:{door.server_port}", []
+
+    def run(*command):   # as a program of its own, because whoever opens the pipe waits for ever
+        done = subprocess.run(command, cwd=HERE, capture_output=True, text=True, timeout=20)
+        return done.stdout.strip() if done.returncode == 0 else "refused"
+
+    in_python = "import sys, chorusdb; print(chorusdb.Swarm(sys.argv[1]).hand(sys.argv[2]))"
+    program = os.path.abspath(program)
+    for name in tries:
+        file = f"{tmp}/{name}"
+        became.append((name, run(sys.executable, "-c", in_python, at, file), run(program, "hand", file, "--node", at)))
+    door.shutdown()
+    return became, sent
 
 
 def main():
@@ -44,6 +106,13 @@ def main():
         make.execute(f"COPY orders TO '{folder}/orders' (FORMAT parquet, PARTITION_BY (year), OVERWRITE_OR_IGNORE)")
         make.execute(f"COPY (SELECT * FROM range(5) t(n)) TO '{folder}/five.parquet' (FORMAT parquet)")
         by_year = make.execute("SELECT year, count(*) FROM orders GROUP BY 1 ORDER BY 1").fetchall()
+
+        os.makedirs(f"{tmp}/hand")
+        became, sent = what_is_handed_over(f"{tmp}/hand", args.chorusdb)
+        for name, python, program in became[:-1]:
+            check(f"not handed over, from Python or by the program: {name}", (python, program), ("refused", "refused"))
+        check("an ordinary file is, by both", became[-1][1:], ("/file/taken", "/file/taken"))
+        check("and nothing else was sent", sent, [b"an ordinary file"] * 2)
 
         env = dict(os.environ, HOME=home)
         os.makedirs(home)

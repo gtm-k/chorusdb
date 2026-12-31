@@ -1310,6 +1310,9 @@ node there. (`chorusdb::http` takes them, `chorusdb::hand` sends them.)
 - **Whether the node is of the right swarm is asked on each connection,**
   before anything else is sent on it (`GET /hand`). A publish can last long
   enough for another node to be started in the first one's place.
+- **What is refused:** anything but a regular file, and anything whose real
+  place is in a store's folder, since the swarm's key lies there. The
+  program and the Python helper apply the same rule before they send.
 - **The answer to a hand-over waits for the coordinator.** The node asks
   it for the head, which it sends after the `Have`s on the same
   connection. The coordinator takes messages in the order they were sent,

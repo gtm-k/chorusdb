@@ -21,6 +21,7 @@ import http.client
 import os
 import re
 import shutil
+import stat
 import subprocess
 import urllib.error
 import urllib.parse
@@ -56,6 +57,36 @@ def _start(args):
             facts[name.strip()] = value.strip()
     proc.wait()
     raise ChorusError(f"`{' '.join(map(str, args))}` stopped before it was ready (exit code {proc.returncode})")
+
+
+def _is(kind, path):
+    """Whether there is something of this kind at `path`. Links are followed."""
+    try:
+        return kind(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _check_file(path):
+    """Refuse what `chorusdb hand` refuses: anything but a file, and whatever belongs to a ChorusDB store.
+
+    The folder of `chorusdb serve` holds the key the swarm is signed with. A link may lead into it, so it is the
+    folders the file really lies in that count. Nothing is opened here: to open a pipe is to wait for whoever writes
+    into it. (The same rule in Rust: `outside_store` and `Near::file`.)
+    """
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise ChorusError(f"{path} is not a file")
+    folder = os.path.dirname(os.path.realpath(path))
+    while True:
+        def has(name, kind):
+            return _is(kind, os.path.join(folder, name))
+        if (has(".chorusdb-store", lambda _: True)
+                or has("key", stat.S_ISREG) and has("head", stat.S_ISREG) and has("blocks", stat.S_ISDIR)):
+            raise ChorusError(f"{path} belongs to a ChorusDB store ({folder}) and is not handed to anyone")
+        above = os.path.dirname(folder)
+        if above == folder:
+            return
+        folder = above
 
 
 class Swarm:
@@ -128,9 +159,10 @@ class Swarm:
         Returns an address, `/file/<hash>/<name>`. Send it to whoever is to read the file, on any machine
         with a node of this swarm; there, `handed(address)` is what DuckDB or Polars reads. The address
         names exactly this file as it is now. It is there while a node keeps it: to keep it for good,
-        publish it (`chorusdb add`).
+        publish it (`chorusdb add`). Files of a ChorusDB store are refused.
         """
         path = os.path.expanduser(str(file))
+        _check_file(path)
         name = name or os.path.basename(path)
         connection = http.client.HTTPConnection(self.http, timeout=120)
         try:

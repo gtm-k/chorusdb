@@ -134,6 +134,10 @@ So a signature is good for one request in one swarm:
     of its list of blocks. The reader gets exactly the file that was
     handed over, or an error. It is not signed. Whether to trust what is
     in it depends on who gave you the address.
+  - *What is not sent:* `chorusdb hand` and the Python helper refuse files
+    in a store's folder, where the swarm's key lies, also through a link.
+    The node itself sees only bytes: a program that sends it such a file by
+    other means is not stopped.
   - *Who can read it:* whoever can reach a node and knows the address. No
     list shows it, but the hash crosses the network unencrypted, so an
     address is not a password.
