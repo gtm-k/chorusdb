@@ -39,11 +39,15 @@ pub struct CoordinatorStats {
     pub directory_pairs: u64,
     /// Current version.
     pub version: u64,
+    /// The clients that have joined and have not gone since.
+    pub members: BTreeSet<NodeId>,
 }
 
 /// How long the directory goes on expecting a client that asked about a
 /// chunk to end up holding it.
 const FETCHING_FOR: Micros = 60 * SECOND;
+/// Most clients remembered that were counted as gone.
+const MOST_GONE: usize = 4096;
 /// Most fetching clients named per chunk in one answer.
 const MAX_FETCHERS: usize = 4;
 
@@ -63,6 +67,11 @@ pub struct Coordinator {
     current: Head,
     origin: NodeId,
     members: BTreeSet<NodeId>,
+    /// Members that were counted as gone since. A lost message is enough for
+    /// that, so one may still be there, and is told when it is heard from.
+    /// (With a number that says who went first.)
+    gone: BTreeMap<NodeId, u64>,
+    departures: u64,
     directory: BTreeMap<Hash, BTreeSet<NodeId>>,
     /// Writes waiting for the origin's answer: manifest -> (the node that
     /// asked, base version, the writer that proved it asked).
@@ -119,6 +128,8 @@ impl Coordinator {
             current,
             origin,
             members: BTreeSet::new(),
+            gone: BTreeMap::new(),
+            departures: 0,
             directory: BTreeMap::new(),
             pending: BTreeMap::new(),
             rng: Rng::new(seed),
@@ -208,6 +219,13 @@ impl Coordinator {
         net.send(writer, Message::NotAllowed { why });
     }
 
+    fn admit(&mut self, client: NodeId) {
+        self.gone.remove(&client);
+        if self.members.insert(client) {
+            self.stats.lock().unwrap().members.insert(client);
+        }
+    }
+
     /// Up to `max` elements of `set` other than `exclude`, chosen at random,
     /// plus how many there were in total.
     fn sample(&mut self, set: &BTreeSet<NodeId>, exclude: NodeId, max: usize) -> (Vec<NodeId>, u32) {
@@ -226,12 +244,16 @@ impl Node for Coordinator {
 
     fn on_message(&mut self, from: NodeId, msg: Message, net: &mut dyn Net) {
         *self.stats.lock().unwrap().received.entry(msg.kind()).or_insert(0) += 1;
+        if self.gone.contains_key(&from) && !matches!(msg, Message::Join) {
+            self.admit(from);
+            net.send(from, Message::Welcome { head: self.head, peers: vec![from] });
+        }
         match msg {
             Message::Join => {
                 let members = std::mem::take(&mut self.members);
                 let (peers, _) = self.sample(&members, from, self.max_peers);
                 self.members = members;
-                self.members.insert(from);
+                self.admit(from);
                 net.send(from, Message::Welcome { head: self.head, peers });
             }
             Message::GetHead => net.send(from, Message::HeadIs { head: self.head }),
@@ -398,6 +420,13 @@ impl Node for Coordinator {
         if !self.members.remove(&peer) {
             return;
         }
+        self.stats.lock().unwrap().members.remove(&peer);
+        self.departures += 1;
+        self.gone.insert(peer, self.departures);
+        if self.gone.len() > MOST_GONE {
+            let first = self.gone.iter().min_by_key(|(_, at)| **at).map(|(id, _)| *id);
+            first.and_then(|id| self.gone.remove(&id));
+        }
         let mut removed = 0;
         self.directory.retain(|_, set| {
             if set.remove(&peer) {
@@ -490,6 +519,58 @@ mod tests {
         assert_eq!(stats.lock().unwrap().version, 2);
         assert!(matches!(write(&mut second, 1, m3), Message::Stale { .. }));
         assert!(matches!(write(&mut second, 2, m3), Message::Committed { head } if head.claimed().version == 3));
+    }
+
+    #[test]
+    fn a_client_counted_as_gone_is_told_when_it_is_heard_from() {
+        let stats = shared(CoordinatorStats::default());
+        let mut c =
+            Coordinator::new(Signer::from_seed([7; 32]), Hash::of(b"1"), ORIGIN, 1, stats.clone()).naming_fetchers();
+        let (mut net, blob, holders) =
+            (FakeNet::default(), Hash::of(b"blob"), |net: &mut FakeNet| match net.sent.pop() {
+                Some((8, Message::Sources { entries })) => entries[0].holders.clone(),
+                other => panic!("{other:?}"),
+            });
+        let have = || Message::Have { names: vec![blob] };
+        let ask = || Message::WhoHas { names: vec![blob] };
+        c.on_message(7, Message::Join, &mut net);
+        c.on_message(7, have(), &mut net);
+        c.on_message(8, ask(), &mut net);
+        assert_eq!(holders(&mut net), [7]);
+        // A message to it was lost.
+        c.on_unreachable(7, &mut net);
+        c.on_message(8, ask(), &mut net);
+        assert_eq!(holders(&mut net), [0; 0]);
+        assert!(stats.lock().unwrap().members.is_empty());
+        net.sent.clear();
+        c.on_message(7, Message::GetHead, &mut net);
+        let head = c.head();
+        assert_eq!(net.sent[0], (7, Message::Welcome { head, peers: vec![7] }), "it finds itself named");
+        assert_eq!(net.sent[1..], [(7, Message::HeadIs { head })]);
+        assert_eq!(stats.lock().unwrap().members, [7].into());
+        // Once. And neither one that joins again nor one that never joined
+        // is told such a thing.
+        net.sent.clear();
+        c.on_message(7, Message::GetHead, &mut net);
+        c.on_message(8, Message::GetHead, &mut net);
+        c.on_unreachable(8, &mut net);
+        c.on_message(8, Message::GetHead, &mut net);
+        c.on_unreachable(7, &mut net);
+        c.on_message(7, Message::Join, &mut net);
+        let answers: Vec<&Message> = net.sent.iter().map(|(_, msg)| msg).collect();
+        let is = Message::HeadIs { head };
+        assert_eq!(answers, [&is, &is, &is, &Message::Welcome { head, peers: vec![] }]);
+        // Of very many that went, the last ones are remembered, whatever
+        // their ids.
+        for id in (100..100 + MOST_GONE as NodeId).chain([7]) {
+            c.on_message(id, Message::Join, &mut net);
+            c.on_unreachable(id, &mut net);
+        }
+        for (id, told) in [(7, 2), (100, 1), (101, 2)] {
+            net.sent.clear();
+            c.on_message(id, Message::GetHead, &mut net);
+            assert_eq!(net.sent.len(), told, "node {id}");
+        }
     }
 
     #[test]
