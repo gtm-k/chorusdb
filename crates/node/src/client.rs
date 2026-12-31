@@ -151,10 +151,6 @@ pub struct ClientConfig {
     /// that head whenever nothing has been heard from the coordinator for
     /// this long. 0: fetch and ask only what is asked for.
     pub check_every: Micros,
-    /// Whoever answers for the origin gets blobs whose size is known from
-    /// somewhere else (a web address). They can then be had while the
-    /// origin itself cannot be reached.
-    pub blocks_elsewhere: bool,
 }
 
 /// Called once with the answer to a [`Local`] request.
@@ -623,6 +619,10 @@ struct Want {
     /// towards the limits on transfers, and how long it takes says nothing
     /// about that client's speed.
     waiting_for_fetcher: bool,
+    /// The request in flight is to the origin, but answered from somewhere
+    /// else ([`Net::elsewhere`]): it does not matter to it whether the origin
+    /// can be reached.
+    elsewhere: bool,
     /// When the request in flight is given up on (0: never).
     deadline: Micros,
     /// The neighbours have been asked about it ([`Client::ask_around`]).
@@ -1181,6 +1181,7 @@ impl Client {
                 asked_total: 0,
                 fetchers: Vec::new(),
                 waiting_for_fetcher: false,
+                elsewhere: false,
                 deadline: 0,
                 asked_around: false,
                 asking_around: false,
@@ -1222,8 +1223,8 @@ impl Client {
         let total = *on_order;
         // The origin is waited for, unless there is reason to think that it
         // is out of reach like the coordinator.
-        let bounded = source != self.cfg.origin
-            || (self.cut_off.is_some() && self.wants.get(&name).is_some_and(|w| self.needs_origin(w)));
+        let elsewhere = net.elsewhere(source, &name);
+        let bounded = source != self.cfg.origin || (self.cut_off.is_some() && !elsewhere);
         let patience = if self.cfg.deadlines && bounded {
             patience(self.expect(source, 0), HOLDER_PATIENCE_MIN, HOLDER_PATIENCE_QUIET)
         } else {
@@ -1234,6 +1235,7 @@ impl Client {
             w.fetchers.retain(|(p, _)| *p != source);
             w.state = WantState::Asked(source);
             w.if_idle = if_idle;
+            w.elsewhere = elsewhere;
             w.asked_at = net.now();
             w.asked_own = own;
             w.asked_total = total;
@@ -1265,6 +1267,7 @@ impl Client {
             w.fetchers.retain(|(p, _)| *p != peer);
             w.state = WantState::Asked(peer);
             w.if_idle = false;
+            w.elsewhere = false;
             w.asked_at = now;
             w.asked_own = 0;
             w.asked_total = 0;
@@ -1544,7 +1547,7 @@ impl Client {
                 // No client has it (or none is left to try): the origin must
                 // serve it.
                 if w.candidates.is_empty() {
-                    if !origin_up || !self.can_ask_origin(w) {
+                    if !self.can_ask_origin(name, net) {
                         continue;
                     }
                     chosen = Some((*name, self.cfg.origin, false));
@@ -1582,12 +1585,12 @@ impl Client {
             let now = net.now();
             // As in `OriginWhileIdle`: not while the origin asked to be left
             // alone, and after a refusal one request at a time. While this
-            // client is cut off, only if the origin is heard from.
-            let origin_up = now >= self.origin_down_until;
-            let origin_open = origin_up
-                && self.cut_off.is_none_or(|cut| !cut.origin_out && self.origin_heard > cut.noticed)
-                && now >= self.origin_busy_until
-                && (self.origin_backoff == 0 || !self.wants.values().any(|w| w.if_idle));
+            // client is cut off, only if the origin is heard from (or not
+            // needed).
+            let origin_there = now >= self.origin_down_until
+                && self.cut_off.is_none_or(|cut| !cut.origin_out && self.origin_heard > cut.noticed);
+            let origin_open =
+                now >= self.origin_busy_until && (self.origin_backoff == 0 || !self.wants.values().any(|w| w.if_idle));
             // (blob, source, ask with `GetIfIdle`)
             let mut chosen: Option<(Hash, NodeId, bool)> = None;
             // (blob, client still fetching it, expected wait)
@@ -1596,7 +1599,10 @@ impl Client {
             let mut lost: Option<Hash> = None;
             for (name, w) in &self.wants {
                 let size = w.size.map_or(TYPICAL_BLOB, u64::from);
-                let may_ask_origin = origin_open && !w.origin_busy && !w.origin_failed;
+                let may_ask_origin = || {
+                    let open = origin_open && !w.origin_busy && !w.origin_failed;
+                    open && (origin_there || net.elsewhere(origin, name))
+                };
                 match w.state {
                     WantState::NeedLookup | WantState::Asked(_) => continue,
                     WantState::LookupSent => {
@@ -1604,7 +1610,7 @@ impl Client {
                         // only if that is expected to beat waiting for the
                         // answer and then fetching from whoever it names
                         // (or from the origin after all, if it names nobody).
-                        if !room || !may_ask_origin {
+                        if !room || !may_ask_origin() {
                             continue;
                         }
                         let from_origin = self.expect(origin, size) as f64;
@@ -1623,7 +1629,7 @@ impl Client {
                             // it: take its copy if that is expected sooner
                             // than the origin's, or if the origin is busy.
                             if let Some((peer, via)) = self.soonest_fetcher(w, size, now) {
-                                if room && may_ask_origin && self.expect(origin, size) < via {
+                                if room && may_ask_origin() && self.expect(origin, size) < via {
                                     chosen = Some((*name, origin, true));
                                 } else {
                                     waiting = Some((*name, peer, via));
@@ -1637,8 +1643,7 @@ impl Client {
                                 lost = Some(*name);
                                 break;
                             }
-                            let gone_for_now = !origin_up && self.needs_origin(w);
-                            if !room || gone_for_now || !self.can_ask_origin(w) {
+                            if !room || !self.can_ask_origin(name, net) {
                                 continue;
                             }
                             // No client has it (or none is left to try): the
@@ -1667,7 +1672,7 @@ impl Client {
                             }
                         }
                         let from_origin = self.expect(origin, size);
-                        let pick = match (free, may_ask_origin) {
+                        let pick = match (free, may_ask_origin()) {
                             (Some((t, _, _)), true) if from_origin < t => Some((from_origin, origin, true)),
                             (Some((t, _, p)), _) => Some((t, p, false)),
                             (None, true) => Some((from_origin, origin, true)),
@@ -2606,7 +2611,7 @@ impl Client {
     /// Since when has the origin owed an answer and not been heard from?
     /// (Not counting blobs that come from elsewhere.)
     fn origin_quiet_since(&self) -> Option<Micros> {
-        let asked = |w: &&Want| w.state == WantState::Asked(self.cfg.origin) && self.needs_origin(w);
+        let asked = |w: &&Want| w.state == WantState::Asked(self.cfg.origin) && !w.elsewhere;
         let oldest = self.wants.values().filter(asked).map(|w| w.asked_at).min()?;
         Some(oldest.max(self.origin_heard))
     }
@@ -2700,15 +2705,9 @@ impl Client {
             self.origin_silent(net);
         }
         let mut asked = false;
-        for name in self.wants.keys().copied().collect::<Vec<_>>() {
-            let needs_origin = self.wants.get(&name).is_some_and(|w| self.needs_origin(w));
-            if let Some(w) = self.wants.get_mut(&name) {
-                let WantState::Asked(source) = w.state else { continue };
-                if source != self.cfg.origin || needs_origin {
-                    w.deadline = now + HOLDER_PATIENCE_MIN;
-                    asked = true;
-                }
-            }
+        for w in self.wants.values_mut().filter(|w| matches!(w.state, WantState::Asked(_)) && !w.elsewhere) {
+            w.deadline = now + HOLDER_PATIENCE_MIN;
+            asked = true;
         }
         if asked {
             net.set_timer(HOLDER_PATIENCE_MIN, token(TOKEN_DEADLINE, 0));
@@ -2729,13 +2728,11 @@ impl Client {
         let origin_out = cut.origin_out;
         let hello = if self.cfg.peer_sharing { Message::Join } else { Message::GetHead };
         net.send(self.cfg.coordinator, hello);
-        if !self.cfg.blocks_elsewhere {
-            if origin_out {
-                net.reset(self.cfg.origin);
-            }
-            // The smallest question it answers.
-            net.send(self.cfg.origin, Message::Check { names: Vec::new() });
+        if origin_out {
+            net.reset(self.cfg.origin);
         }
+        // The smallest question it answers.
+        net.send(self.cfg.origin, Message::Check { names: Vec::new() });
         net.set_timer(RETRY_AFTER, token(TOKEN_KNOCK, self.knocks));
     }
 
@@ -2766,8 +2763,7 @@ impl Client {
             }
         } else if from == self.cfg.origin {
             self.origin_heard = net.now();
-            // (If its blocks lie elsewhere, that may have been elsewhere.)
-            if let Some(cut) = self.cut_off.as_mut().filter(|_| !self.cfg.blocks_elsewhere) {
+            if let Some(cut) = self.cut_off.as_mut() {
                 cut.origin_out = false;
                 self.origin_down_until = 0;
             }
@@ -2820,15 +2816,14 @@ impl Client {
         self.report.lock().unwrap().in_touch = self.in_touch.len();
     }
 
-    /// Would this blob have to come from the origin itself? (Not if it can
-    /// be had where the origin's blocks lie.)
-    fn needs_origin(&self, w: &Want) -> bool {
-        !(self.cfg.blocks_elsewhere && w.size.is_some())
+    fn origin_out(&self) -> bool {
+        self.cut_off.is_some_and(|cut| cut.origin_out)
     }
 
     /// Is there a point in asking the origin for this blob now?
-    fn can_ask_origin(&self, w: &Want) -> bool {
-        self.cut_off.is_none_or(|cut| !cut.origin_out || !self.needs_origin(w))
+    fn can_ask_origin(&self, name: &Hash, net: &dyn Net) -> bool {
+        let there = net.now() >= self.origin_down_until && !self.origin_out();
+        there || net.elsewhere(self.cfg.origin, name)
     }
 
     /// The origin cannot be reached. Requests to it are lost: they go to
@@ -2843,9 +2838,8 @@ impl Client {
         let asked: Vec<(Hash, u64)> = self
             .wants
             .iter()
-            .filter(|(_, w)| w.state == WantState::Asked(origin))
             // One being read elsewhere is still on its way.
-            .filter(|(_, w)| self.needs_origin(w) || w.if_idle)
+            .filter(|(_, w)| w.state == WantState::Asked(origin) && !w.elsewhere)
             .map(|(name, w)| (*name, w.asked_own))
             .collect();
         for (name, own) in asked {
@@ -2862,7 +2856,7 @@ impl Client {
     /// A moment after the coordinator was lost: who else has not answered?
     fn take_stock(&mut self, net: &mut dyn Net) {
         let Some(cut) = self.cut_off else { return };
-        if !cut.origin_out && self.origin_heard <= cut.noticed && !self.cfg.blocks_elsewhere {
+        if !cut.origin_out && self.origin_heard <= cut.noticed {
             self.origin_silent(net);
         }
         let away: Vec<NodeId> = self.neighbours.difference(&self.in_touch).copied().collect();
@@ -3083,7 +3077,7 @@ impl Client {
         let given_up: Vec<Hash> = self
             .wants
             .iter()
-            .filter(|(_, w)| sourceless(w) && !self.can_ask_origin(w))
+            .filter(|(name, w)| sourceless(w) && cut.origin_out && !net.elsewhere(self.cfg.origin, name))
             .map(|(name, _)| *name)
             .collect();
         if given_up.is_empty() {
@@ -3336,7 +3330,16 @@ impl Node for Client {
             if from == self.me {
                 return; // an address of an earlier run of this very program
             }
-            self.heard(from, net);
+            // (An answer from elsewhere does not show that the origin is there.)
+            let elsewhere = match &msg {
+                Message::Blob { name, .. } | Message::Missing { name } => {
+                    self.wants.get(name).is_some_and(|w| w.elsewhere && w.state == WantState::Asked(from))
+                }
+                _ => false,
+            };
+            if !elsewhere {
+                self.heard(from, net);
+            }
         }
         match msg {
             Message::Welcome { head, peers } if from == self.cfg.coordinator => {

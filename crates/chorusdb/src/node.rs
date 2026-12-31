@@ -127,7 +127,6 @@ pub fn client_config(tuning: &Tuning, key: PublicKey, seed: u64) -> ClientConfig
         share_fetches: tuning.share_fetches,
         deadlines: tuning.deadlines,
         check_every: 0,
-        blocks_elsewhere: false,
     }
 }
 
@@ -449,7 +448,6 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
     let seed = u64::from_le_bytes(random[..8].try_into().expect("eight bytes"));
     let mut cfg = client_config(&tuning, options.key, seed);
     cfg.check_every = CHECK_EVERY;
-    cfg.blocks_elsewhere = site.is_some();
     let report = shared(ClientReport::default());
     let watched = report.clone();
     // Where the main system is, `join` says, whatever an earlier run knew: it

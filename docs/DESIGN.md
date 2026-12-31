@@ -1243,9 +1243,16 @@ is what differs.
   origin counts one block's worth of sending per request, as if it had
   sent the block itself. Its "not here" for a block never reaches the
   client, which would take it to mean the block cannot be had.
-- **If the origin cannot be reached,** the questions in flight are
-  dropped and for 30 s blocks are fetched without asking. The address
-  may well still answer.
+- **If the origin cannot be reached, or does not answer such a question
+  within 3 seconds,** every block that waits for an answer is fetched at
+  the address without one, and for 30 s nobody asks. The address may well
+  still answer. Only the question is given 3 seconds: a block on its way
+  from the address has the time it needs.
+- **What has no place at the address comes from the origin or a
+  neighbour.** That is so for lists and catalogs, and for the blocks of a
+  file that was handed over (7.9). The layer tells the client which
+  requests are answered from elsewhere (`Net::elsewhere`). All others go to
+  the origin itself, and are given up on when that cannot be reached.
 - **`https://` is TLS by a library, checked the way the machine checks.**
   The reader (`chorusdb::web`) wraps the connection with `rustls`: TLS
   1.2 or 1.3, HTTP/1.1 inside, one handshake per kept-open connection.

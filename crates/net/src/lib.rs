@@ -66,6 +66,13 @@ pub trait Net {
     /// link the answer may still be on its way. Nothing to do for a
     /// transport without connections.
     fn reset(&mut self, _peer: NodeId) {}
+    /// Whether a request for the blob `name` that is sent to `peer` is
+    /// answered from somewhere else (a web address, say). Its answer then
+    /// comes, and says that it is from `peer`, even if `peer` itself cannot
+    /// be reached.
+    fn elsewhere(&self, _peer: NodeId, _name: &chorusdb_core::Hash) -> bool {
+        false
+    }
 }
 
 /// A request handed to a node by the program it runs in, not by the

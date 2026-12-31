@@ -106,7 +106,6 @@ fn config(budget_bytes: u64) -> ClientConfig {
         share_fetches: true,
         deadlines: true,
         check_every: 0,
-        blocks_elsewhere: false,
     }
 }
 

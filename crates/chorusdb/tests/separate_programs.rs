@@ -1700,6 +1700,53 @@ fn beside_a_bucket(name: &str, big: &[u8], more: &[&str]) -> (Web, [Folder; 3], 
 }
 
 #[test]
+fn a_file_handed_over_beside_a_bucket_is_not_waited_for_when_nobody_is_left_to_send_it() {
+    let big = content(110, MIB + 7);
+    let (_web, _folders, serving, [one, two]) = beside_a_bucket("handed", &big, &[]);
+    let made = content(111, MIB + 9);
+    let out = Folder::new("sp-handed-out", &[("made.bin", made)]);
+    let (ok, handed) = hand(&one, &[path(&out.0.join("made.bin"))]);
+    assert!(ok, "{handed}");
+    // The second node knows of which blocks it is made, and holds none.
+    assert_eq!(http(two.http(), "HEAD", handed.trim_end(), &[]).status, 200);
+    assert_eq!(http(two.http(), "HEAD", "/v/2/big.bin", &[]).status, 200);
+    one.kill();
+    serving.kill();
+    let (answer, took) = timed(&two, handed.trim_end());
+    assert_eq!(answer.status, 503, "{}", words(&answer));
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    // The bucket is still there.
+    let (answer, took) = timed(&two, "/v/2/big.bin");
+    assert!(answer.status == 200 && answer.body == big, "{}", words(&answer));
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bucket_is_read_although_the_main_system_does_not_say_whether_it_is_busy() {
+    let big = content(112, 12 * MIB + 7);
+    let (web, folders, serving, [one, two]) = beside_a_bucket("asked", &big, &["--source-mbit", "8000"]);
+    assert_eq!(http(two.http(), "HEAD", "/v/2/big.bin", &[]).status, 200);
+    two.kill();
+    let two = node(&serving, Some(&folders[2].0));
+    for node in [&one, &two] {
+        assert_eq!(http(node.http(), "HEAD", "/v/2/big.bin", &[]).status, 200);
+    }
+    let sent = web.sent();
+    signal(&serving, "STOP");
+    let (answer, took) = timed(&two, "/v/2/big.bin");
+    assert!(answer.status == 200 && answer.body == big, "{}", words(&answer));
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert_eq!(web.sent() - sent, big.len() as u64, "each block was fetched once");
+    // It is not waited for again.
+    let (answer, took) = timed(&one, "/v/2/big.bin");
+    assert!(answer.status == 200 && answer.body == big, "{}", words(&answer));
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    signal(&serving, "CONT");
+    wait_for("the main system to be found again", || timed(&two, "/latest/big.bin").0.status == 200);
+}
+
+#[test]
 fn a_file_is_not_said_to_be_taken_if_there_was_no_room_for_it() {
     const FROM_THERE: &str = "bytes fetched from that address (counted with the origin's above)";
     let big = content(113, 2 * MIB);

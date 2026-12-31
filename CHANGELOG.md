@@ -71,6 +71,9 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
 - If the main system lost its list of nodes, or the last lines of it in a
   power cut, it could not answer the nodes that were running until they
   were started again.
+- With files in a bucket and `--source-mbit` set, a reader could wait for
+  minutes if the main system went silent. The node now reads from the
+  bucket without asking after three seconds.
 - A node that was refused many times in a row could take a source for far
   slower than it is.
 - `publish`, `add` and `replace` on a swarm whose files stay at a web

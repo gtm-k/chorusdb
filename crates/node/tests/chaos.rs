@@ -1673,7 +1673,6 @@ fn config(key: chorusdb_core::PublicKey, budget: u64, seed: u64) -> ClientConfig
         share_fetches: tuning.share_fetches,
         deadlines: tuning.deadlines,
         check_every: 10 * SECOND,
-        blocks_elsewhere: false,
     }
 }
 

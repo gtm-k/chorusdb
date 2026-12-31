@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use chorusdb_core::{FileList, Hash};
 use chorusdb_net::tcp::Door;
 use chorusdb_net::{LocalRequest, Message, Micros, Net, Node, NodeId, Work, SECOND};
+use chorusdb_node::client::SILENCE;
 
 use crate::publish::{cut_stream, listed, Scanned};
 use crate::web::{patiently, Fetcher, Site, WebError};
@@ -107,6 +108,12 @@ impl Places {
     /// The places known for the block named `name`, newest first.
     pub fn of(&self, name: &Hash) -> Vec<Place> {
         self.known.lock().unwrap().get(name).cloned().unwrap_or_default()
+    }
+
+    /// Is a place known for the block named `name`? (Once one is, there is
+    /// one for good.)
+    pub fn has(&self, name: &Hash) -> bool {
+        self.known.lock().unwrap().contains_key(name)
     }
 
     /// How many blocks a place is known for.
@@ -223,9 +230,11 @@ fn worker(site: Site, jobs: Arc<Mutex<Receiver<Job>>>, done: Sender<Fetched>, st
     }
 }
 
-/// After the origin could not be reached, blocks are fetched without
-/// asking it first for this long.
+/// An origin that is out of reach, or did not answer a question, is tried
+/// again this long after the last time. Nobody waits for that.
 const UNASKED_FOR: Micros = 30 * SECOND;
+/// The timer of [`ViaSource`] itself. The node inside never uses this token.
+const TOKEN_UNANSWERED: u64 = u64::MAX;
 
 /// The line of a swarm's note that tells nodes to ask the origin before
 /// they fetch a block at the web address.
@@ -308,23 +317,67 @@ impl Note {
 /// A plain `Get` is what the node sends when nobody else can have the
 /// block. It goes to the address at once, and to the origin as well, so
 /// that the origin counts this block too.
+///
+/// Asking first is a courtesy to the address and must not become a way to
+/// be kept from it. An origin that cannot be reached, or that leaves a
+/// question unanswered for [`SILENCE`], is not waited for: every block that
+/// waits for its word is fetched, and so are those asked for from then on,
+/// until something is heard from the origin again.
+///
+/// ## What the node inside can rely on
+///
+/// A request for a block with a known place is answered, whatever becomes
+/// of the origin ([`Net::elsewhere`]). So the node does not take it as lost
+/// when the origin is. Any other request does go to the origin: for a list,
+/// or for a block of a file that one node handed to the others, which is in
+/// no list this node has read and may not be at the address at all.
 pub struct ViaSource {
     inner: Box<dyn Node>,
     origin: NodeId,
     places: Arc<Places>,
-    jobs: Sender<Job>,
+    jobs: Jobs,
     asking: Option<Asking>,
 }
 
-/// The requests the origin has been asked about and has not answered.
+/// The way to those who fetch.
+struct Jobs {
+    queue: Sender<Job>,
+    /// Blocks that nobody fetches, because all of them have stopped. The
+    /// node inside is told so before anything else happens.
+    refused: Vec<Hash>,
+}
+
+impl Jobs {
+    fn fetch(&mut self, name: Hash, places: Vec<Place>) {
+        if self.queue.send(Job { name, places }).is_err() {
+            self.refused.push(name);
+        }
+    }
+}
+
+/// What the origin is asked before a block is fetched.
 #[derive(Default)]
 struct Asking {
-    waiting: BTreeMap<Hash, Vec<Place>>,
-    /// Blocks that could not be handed to a fetcher: what the origin says
-    /// about them is all the node will hear.
-    unfetched: BTreeSet<Hash>,
-    /// Until this time the origin is not asked: it could not be reached.
-    not_before: Micros,
+    /// The questions it has not answered: where the block lies, and when
+    /// the question was put.
+    waiting: BTreeMap<Hash, (Vec<Place>, Micros)>,
+    /// The timer for them is running.
+    timed: bool,
+    /// The origin could not be reached or did not answer, and has not been
+    /// heard from since. Its word is not waited for.
+    silent: bool,
+    /// While it is silent: when to send it something again.
+    try_at: Micros,
+}
+
+impl Asking {
+    /// The origin does not answer: go ahead without it.
+    fn give_up(&mut self, now: Micros, jobs: &mut Jobs) {
+        (self.silent, self.try_at) = (true, now + UNASKED_FOR);
+        for (name, (places, _)) in std::mem::take(&mut self.waiting) {
+            jobs.fetch(name, places);
+        }
+    }
 }
 
 /// The network as the node inside sees it.
@@ -332,21 +385,25 @@ struct Diverting<'a> {
     net: &'a mut dyn Net,
     origin: NodeId,
     places: &'a Places,
-    jobs: &'a Sender<Job>,
+    jobs: &'a mut Jobs,
     asking: Option<&'a mut Asking>,
 }
 
 impl ViaSource {
-    /// The network to hand the node inside.
-    fn diverting<'a>(&'a mut self, net: &'a mut dyn Net) -> (&'a mut (dyn Node + 'static), Diverting<'a>) {
-        let diverting = Diverting {
+    /// Let the node inside do something, and tell it of the blocks that
+    /// nobody fetches.
+    fn inside(&mut self, net: &mut dyn Net, work: impl FnOnce(&mut dyn Node, &mut dyn Net)) {
+        let mut net = Diverting {
             net,
             origin: self.origin,
             places: &self.places,
-            jobs: &self.jobs,
+            jobs: &mut self.jobs,
             asking: self.asking.as_mut(),
         };
-        (self.inner.as_mut(), diverting)
+        work(self.inner.as_mut(), &mut net);
+        while let Some(name) = net.jobs.refused.pop() {
+            self.inner.on_message(self.origin, Message::Missing { name }, &mut net);
+        }
     }
 
     /// Whether `msg` from the origin is for the node inside. An answer to
@@ -357,22 +414,36 @@ impl ViaSource {
     /// says nothing about whether the block can be had.
     fn for_the_node(&mut self, msg: &Message) -> bool {
         let Some(asking) = &mut self.asking else { return true };
+        asking.silent = false;
         match msg {
             Message::Missing { name } => match asking.waiting.remove(name) {
                 // The address is not busy with others: fetch it there.
-                Some(places) => {
-                    // If nothing fetches any more, the node is told what
-                    // the origin said: it cannot be had.
-                    self.jobs.send(Job { name: *name, places }).is_err()
+                Some((places, _)) => {
+                    self.jobs.fetch(*name, places);
+                    false
                 }
-                None => asking.unfetched.remove(name) || self.places.of(name).is_empty(),
+                None => !self.places.has(name),
             },
             // "Busy" answers a question; one nobody is waiting for (the
             // block is on its way from the address by now) would only
             // make the node drop a fetch that is under way.
-            Message::Busy { name, .. } => asking.waiting.remove(name).is_some() || self.places.of(name).is_empty(),
+            Message::Busy { name, .. } => asking.waiting.remove(name).is_some() || !self.places.has(name),
             _ => true,
         }
+    }
+
+    /// The timer for the questions to the origin.
+    fn on_unanswered(&mut self, net: &mut dyn Net) {
+        let Some(asking) = &mut self.asking else { return };
+        asking.timed = false;
+        let Some(oldest) = asking.waiting.values().map(|(_, asked)| *asked).min() else { return };
+        let waited = net.now().saturating_sub(oldest);
+        if waited < SILENCE {
+            asking.timed = true;
+            net.set_timer(SILENCE - waited, TOKEN_UNANSWERED);
+            return;
+        }
+        asking.give_up(net.now(), &mut self.jobs);
     }
 }
 
@@ -397,22 +468,20 @@ impl Net for Diverting<'_> {
                         // "If you are not busy": the origin answers that
                         // for the address. The block is fetched when it
                         // has said "not here".
-                        Some(asking) if matches!(msg, Message::GetIfIdle { .. }) && now >= asking.not_before => {
-                            asking.waiting.insert(*name, places);
+                        Some(asking) if matches!(msg, Message::GetIfIdle { .. }) && !asking.silent => {
+                            asking.waiting.insert(*name, (places, now));
+                            if !std::mem::replace(&mut asking.timed, true) {
+                                self.net.set_timer(SILENCE, TOKEN_UNANSWERED);
+                            }
                         }
                         // Fetched at once, and the origin is told, so
                         // that it knows what the address is busy with.
                         // Its "not here" is not passed on.
-                        Some(asking) if now >= asking.not_before => {
-                            if self.jobs.send(Job { name: *name, places }).is_err() {
-                                asking.unfetched.insert(*name);
-                            }
+                        Some(asking) if !asking.silent || now >= asking.try_at => {
+                            asking.try_at = now + UNASKED_FOR;
+                            self.jobs.fetch(*name, places);
                         }
-                        _ => {
-                            if self.jobs.send(Job { name: *name, places }).is_ok() {
-                                return;
-                            }
-                        }
+                        _ => return self.jobs.fetch(*name, places),
                     }
                 }
             }
@@ -431,31 +500,40 @@ impl Net for Diverting<'_> {
     fn reset(&mut self, peer: NodeId) {
         self.net.reset(peer);
     }
+
+    fn elsewhere(&self, peer: NodeId, name: &Hash) -> bool {
+        peer == self.origin && self.places.has(name)
+    }
 }
 
 impl Node for ViaSource {
     fn on_start(&mut self, net: &mut dyn Net) {
-        let (inner, mut net) = self.diverting(net);
-        inner.on_start(&mut net);
+        self.inside(net, |inner, net| inner.on_start(net));
     }
 
     fn on_message(&mut self, from: NodeId, msg: Message, net: &mut dyn Net) {
-        if from == self.origin && !self.for_the_node(&msg) {
-            return;
-        }
-        let (inner, mut net) = self.diverting(net);
-        inner.on_message(from, msg, &mut net);
+        let for_the_node = from != self.origin || self.for_the_node(&msg);
+        self.inside(net, |inner, net| {
+            if for_the_node {
+                inner.on_message(from, msg, net);
+            }
+        });
     }
 
     fn on_timer(&mut self, token: u64, net: &mut dyn Net) {
-        let (inner, mut net) = self.diverting(net);
-        inner.on_timer(token, &mut net);
+        if token == TOKEN_UNANSWERED {
+            self.on_unanswered(net);
+        }
+        self.inside(net, |inner, net| {
+            if token != TOKEN_UNANSWERED {
+                inner.on_timer(token, net);
+            }
+        });
     }
 
     fn on_local(&mut self, request: LocalRequest, net: &mut dyn Net) {
         let origin = self.origin;
-        let (inner, mut net) = self.diverting(net);
-        match request.downcast::<Fetched>() {
+        self.inside(net, |inner, net| match request.downcast::<Fetched>() {
             // The answer the origin would have given.
             Ok(fetched) => {
                 let Fetched { name, bytes } = *fetched;
@@ -463,30 +541,24 @@ impl Node for ViaSource {
                     Some(bytes) => Message::Blob { name, bytes },
                     None => Message::Missing { name },
                 };
-                inner.on_message(origin, msg, &mut net);
+                inner.on_message(origin, msg, net);
             }
-            Err(request) => inner.on_local(request, &mut net),
-        }
+            Err(request) => inner.on_local(request, net),
+        });
     }
 
     fn on_unreachable(&mut self, peer: NodeId, net: &mut dyn Net) {
         if peer == self.origin {
-            // The questions are lost, and the node inside takes its
-            // requests to the origin as lost too. The address may well
-            // answer: when the node asks again, it is not kept waiting
-            // for an origin that is not there.
+            // The questions are lost. The address may well answer.
             if let Some(asking) = &mut self.asking {
-                asking.waiting.clear();
-                asking.not_before = net.now() + UNASKED_FOR;
+                asking.give_up(net.now(), &mut self.jobs);
             }
         }
-        let (inner, mut net) = self.diverting(net);
-        inner.on_unreachable(peer, &mut net);
+        self.inside(net, |inner, net| inner.on_unreachable(peer, net));
     }
 
     fn on_progress(&mut self, peer: NodeId, net: &mut dyn Net) {
-        let (inner, mut net) = self.diverting(net);
-        inner.on_progress(peer, &mut net);
+        self.inside(net, |inner, net| inner.on_progress(peer, net));
     }
 }
 
@@ -546,7 +618,13 @@ pub fn divert(
     }
     let places = Arc::new(Places::default());
     Diverted {
-        node: ViaSource { inner, origin, places: places.clone(), jobs, asking: ask_first.then(Asking::default) },
+        node: ViaSource {
+            inner,
+            origin,
+            places: places.clone(),
+            jobs: Jobs { queue: jobs, refused: Vec::new() },
+            asking: ask_first.then(Asking::default),
+        },
         places,
         stats,
         results: Results(results),
@@ -816,6 +894,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct FakeNet {
         sent: Vec<(NodeId, Message)>,
+        /// The timers it set: when each is due, and its token.
+        timers: Vec<(Micros, u64)>,
         now: Micros,
     }
 
@@ -829,7 +909,9 @@ pub(crate) mod tests {
         fn send(&mut self, to: NodeId, msg: Message) {
             self.sent.push((to, msg));
         }
-        fn set_timer(&mut self, _after: Micros, _token: u64) {}
+        fn set_timer(&mut self, after: Micros, token: u64) {
+            self.timers.push((self.now + after, token));
+        }
         fn cpu_time(&self, _work: Work) -> Micros {
             0
         }
@@ -1007,22 +1089,99 @@ pub(crate) mod tests {
         node.on_message(ORIGIN, busy(tag), &mut net);
         assert_eq!(heard_last(), Some((ORIGIN, busy(tag))));
 
-        // The origin cannot be reached: the question is lost. When the
-        // node asks again, the block is fetched without asking.
-        ask(&mut node, &mut net, Message::GetIfIdle { name: third });
-        assert_eq!(net.sent.pop(), Some((ORIGIN, Message::GetIfIdle { name: third })));
-        node.on_unreachable(ORIGIN, &mut net);
-        ask(&mut node, &mut net, Message::GetIfIdle { name: third });
-        assert!(net.sent.is_empty());
-        deliver(&mut node, &mut net);
-        assert!(matches!(heard_last(), Some((ORIGIN, Message::Blob { name, .. })) if name == third));
-        // An answer that arrives after all changes nothing.
+        // An answer that arrives after all changes nothing. But the origin
+        // is there: it is asked again.
         node.on_message(ORIGIN, Message::Missing { name: third }, &mut net);
-        assert_eq!((heard_last(), fetches()), (None, 3));
-        // After a while the origin is asked again.
-        net.now = UNASKED_FOR;
+        assert_eq!((heard_last(), fetches()), (None, 2));
         ask(&mut node, &mut net, Message::GetIfIdle { name: first });
         assert_eq!(net.sent.pop(), Some((ORIGIN, Message::GetIfIdle { name: first })));
+        assert_eq!(fetches(), 2);
+    }
+
+    #[test]
+    fn an_origin_that_does_not_say_whether_the_address_is_busy_is_not_waited_for() {
+        let file = bytes(6, 2500);
+        let server = web_server(&[("a.bin", file.clone())]);
+        let list = cut_stream(&mut &file[..], 1000, &mut |_, _| Ok(())).unwrap();
+        let (first, second, third) = (list.blocks()[0], list.blocks()[1], list.blocks()[2]);
+        for refuses in [true, false] {
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let diverted = divert(Box::new(Asker { heard: heard.clone() }), ORIGIN, &server.address, 1, true);
+            let Diverted { mut node, places, results, .. } = diverted;
+            places.note("a.bin", Hash::of(&list.encode()), &list);
+            let mut net = FakeNet::default();
+            let ask = |node: &mut ViaSource, net: &mut FakeNet, name: Hash| {
+                node.on_local(Box::new((ORIGIN, Message::GetIfIdle { name })), net);
+                net.sent.pop()
+            };
+            let deliver = |node: &mut ViaSource, net: &mut FakeNet| {
+                let fetched = results.0.recv_timeout(Duration::from_secs(20)).expect("a fetch ends");
+                node.on_local(Box::new(fetched), net);
+                match heard.lock().unwrap().pop() {
+                    Some((ORIGIN, Message::Blob { name, .. })) => name,
+                    other => panic!("{other:?}"),
+                }
+            };
+            let question = |name| Some((ORIGIN, Message::GetIfIdle { name }));
+
+            // Two questions, the second a second later.
+            assert_eq!(ask(&mut node, &mut net, first), question(first));
+            net.now += SECOND;
+            assert_eq!(ask(&mut node, &mut net, second), question(second));
+            assert_eq!(net.timers, [(SILENCE, TOKEN_UNANSWERED)]);
+            if refuses {
+                node.on_unreachable(ORIGIN, &mut net);
+            } else {
+                net.now = SILENCE;
+                node.on_timer(TOKEN_UNANSWERED, &mut net);
+            }
+            // Both blocks are fetched: what the first question did not get,
+            // the second will not get either.
+            let both = BTreeSet::from([deliver(&mut node, &mut net), deliver(&mut node, &mut net)]);
+            assert_eq!(both, BTreeSet::from([first, second]));
+            // From now on nothing is asked.
+            let silent_since = net.now;
+            assert_eq!(ask(&mut node, &mut net, third), None);
+            assert_eq!(deliver(&mut node, &mut net), third);
+            // After a while the origin is sent something, to see whether it
+            // is back. Nobody waits for that.
+            net.now = silent_since + UNASKED_FOR;
+            assert_eq!(ask(&mut node, &mut net, first), question(first));
+            assert_eq!(deliver(&mut node, &mut net), first);
+            assert_eq!(ask(&mut node, &mut net, second), None);
+            assert_eq!(deliver(&mut node, &mut net), second);
+            // It is.
+            node.on_message(ORIGIN, Message::Missing { name: first }, &mut net);
+            assert_eq!(ask(&mut node, &mut net, third), question(third));
+            node.on_message(ORIGIN, Message::Missing { name: third }, &mut net);
+            assert_eq!(deliver(&mut node, &mut net), third);
+            assert!(heard.lock().unwrap().is_empty());
+        }
+        // (Six each time, and nothing was fetched twice.)
+        assert_eq!(server.requests.load(Ordering::SeqCst), 12);
+    }
+
+    #[test]
+    fn when_nobody_fetches_any_more_the_node_is_told_that_the_block_cannot_be_had() {
+        let server = web_server(&[]);
+        let list = cut_stream(&mut &b"abc"[..], 3, &mut |_, _| Ok(())).unwrap();
+        for ask_first in [false, true] {
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let diverted = divert(Box::new(Asker { heard: heard.clone() }), ORIGIN, &server.address, 1, ask_first);
+            let Diverted { mut node, places, results, .. } = diverted;
+            places.note("a.bin", Hash::of(&list.encode()), &list);
+            // The one that fetches stops when nobody takes what it has.
+            drop(results);
+            let mut net = FakeNet::default();
+            let name = list.blocks()[0];
+            let until = Instant::now() + Duration::from_secs(20);
+            while heard.lock().unwrap().is_empty() {
+                assert!(Instant::now() < until);
+                node.on_local(Box::new((ORIGIN, Message::Get { name })), &mut net);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(*heard.lock().unwrap(), [(ORIGIN, Message::Missing { name })]);
+        }
     }
 
     #[test]
