@@ -414,6 +414,9 @@ def main():
     ap.add_argument("--seed", type=int, default=random.randrange(1000))
     ap.add_argument("--keep", action="store_true", help="keep the folder with the logs")
     args = ap.parse_args()
+    # What DuckDB needs to read over HTTP. It is fetched once, and cannot be
+    # any more when this program is in a network of its own.
+    duckdb.connect().execute("INSTALL httpfs")
     links = sys.platform == "linux" and os.geteuid() == 0 and bool(shutil.which("iptables-restore")) and network_of_our_own()
     tmp = tempfile.mkdtemp(prefix="chorusdb-chaos-")
     world = World(args, tmp, links)
