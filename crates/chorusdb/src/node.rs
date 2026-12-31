@@ -30,7 +30,7 @@ use chorusdb_node::cluster::{Tuning, COORDINATOR, ORIGIN};
 use chorusdb_node::{shared, Shared};
 
 use crate::disk::Disk;
-use crate::http::{self, Context, HttpStats, Server};
+use crate::http::{self, Context, HttpStats, Server, Taking};
 use crate::listen_on;
 use crate::reader::Reader;
 use crate::sign_in::SignIn;
@@ -111,6 +111,13 @@ pub fn client_config(tuning: &Tuning, key: PublicKey, seed: u64) -> ClientConfig
     }
 }
 
+/// What a node of the swarm with the key `swarm` takes in from programs on
+/// its machine: files of up to half the `cache_bytes` it may keep, so that
+/// one file cannot drive out all it has. Nothing, if it does not share.
+pub fn taking(sharing: bool, swarm: PublicKey, cache_bytes: u64) -> Option<Taking> {
+    sharing.then_some(Taking { swarm, most: cache_bytes / 2 })
+}
+
 /// What a node that reads its blocks from a web address shows of that.
 #[derive(Clone)]
 pub struct SourceView {
@@ -158,8 +165,10 @@ fn status_text(label: &str, report: &Shared<ClientReport>, stats: &HttpStats, so
          times the origin said it was busy: {}\n\
          blocks that failed their check: {}\n\
          blocks lost from the cache folder and fetched again: {}\n\
+         files handed over on this machine: {}\n\
+         bytes handed over on this machine: {}\n\
          {source}\
-         addresses: /latest/<path> and /v/<version>/<path>\n",
+         addresses: /latest/<path>, /v/<version>/<path> and /file/<hash>/<name>\n",
         stats.requests.load(Ordering::Relaxed),
         stats.body_bytes.load(Ordering::Relaxed),
         r.stats.bytes_from_peers,
@@ -170,6 +179,8 @@ fn status_text(label: &str, report: &Shared<ClientReport>, stats: &HttpStats, so
         r.stats.busy_received,
         r.stats.verify_failures,
         r.stats.lost_from_store,
+        stats.files_taken.load(Ordering::Relaxed),
+        stats.bytes_taken.load(Ordering::Relaxed),
     )
 }
 
@@ -181,15 +192,17 @@ pub struct NodeDoor {
 
 impl NodeDoor {
     /// Open a door on `listener` for the node behind `door`. `label` names
-    /// the node on its status page.
+    /// the node on its status page. `taking` says what it takes in from
+    /// programs on this machine.
     pub fn open(
         listener: TcpListener,
         door: Door,
         report: Shared<ClientReport>,
         label: String,
         timeout: Duration,
+        taking: Option<Taking>,
     ) -> io::Result<NodeDoor> {
-        NodeDoor::open_reading(listener, door, report, label, timeout, None)
+        NodeDoor::open_reading(listener, door, report, label, timeout, taking, None)
     }
 
     /// As [`NodeDoor::open`], for a node that may read its blocks from a
@@ -201,6 +214,7 @@ impl NodeDoor {
         report: Shared<ClientReport>,
         label: String,
         timeout: Duration,
+        taking: Option<Taking>,
         source: Option<SourceView>,
     ) -> io::Result<NodeDoor> {
         let mut reader = Reader::new(door, timeout);
@@ -211,6 +225,7 @@ impl NodeDoor {
             let me = me.clone();
             Context {
                 reader,
+                taking,
                 stats: HttpStats::default(),
                 status: Box::new(move || match me.upgrade() {
                     Some(ctx) => status_text(&label, &report, &ctx.stats, source.as_ref()),
@@ -368,8 +383,9 @@ pub fn start(options: &NodeOptions) -> io::Result<RunningNode> {
     if let Some(results) = results {
         results.deliver_through(endpoint.door());
     }
-    let door =
-        NodeDoor::open_reading(readers, endpoint.door(), report.clone(), format!("node {id}"), options.timeout, view)?;
+    let taking = taking(options.sharing, options.key, options.cache_bytes);
+    let label = format!("node {id}");
+    let door = NodeDoor::open_reading(readers, endpoint.door(), report.clone(), label, options.timeout, taking, view)?;
     Ok(RunningNode { id, http: door.addr(), listen, found_in_cache, report, source, key_from, door, endpoint })
 }
 

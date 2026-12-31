@@ -150,6 +150,18 @@ pub enum Local {
         /// Called with the head.
         reply: Reply<Option<Head>>,
     },
+    /// Keep this blob and offer it to other clients, as if it had been
+    /// fetched. It comes from a program on this client's machine that made
+    /// it, not from another client: that is how a new file is there for the
+    /// neighbours before (or without) going through the origin. It is
+    /// evicted like any other chunk.
+    Keep {
+        /// The blob. Its type says that its name is the hash of its bytes.
+        blob: VerifiedBlob,
+        /// Called once it is in the cache and the directory has been sent
+        /// word of it.
+        reply: Reply<()>,
+    },
 }
 
 /// A [`Local::Need`] not yet answered.
@@ -1500,6 +1512,28 @@ impl Client {
         }
     }
 
+    /// Take in a blob a program on this machine made ([`Local::Keep`]).
+    fn keep(&mut self, blob: VerifiedBlob, net: &mut dyn Net) {
+        let name = blob.name();
+        // Held already: it counts as used just now. It is read back first. If
+        // the cache folder has lost it, it is not held, and is stored anew.
+        if self.load(&name, net).is_some() {
+            self.cache.pin(&name);
+            self.cache.unpin(&name);
+        }
+        // Wanted, and nobody has been asked for it yet: no need to ask. (A
+        // request already sent ends when its answer comes. At worst the blob
+        // is fetched although it is here, if that answer is "busy".)
+        if self.wants.get(&name).is_some_and(|w| !matches!(w.state, WantState::Asked(_))) {
+            self.wants.remove(&name);
+        }
+        let held_for_others = self.held.contains_key(&name).then(|| blob.share());
+        self.store_chunk(blob, 0, false, net);
+        if held_for_others.is_some() {
+            self.answer_held(name, held_for_others, net);
+        }
+    }
+
     /// A chunk from the cache. If the cache listed it but its store cannot
     /// give it back intact, the directory is told this client no longer
     /// holds it.
@@ -2197,6 +2231,10 @@ impl Node for Client {
             Local::Head { fresh: true, reply } => {
                 self.head_waiters.push_back(reply);
                 self.pull_head(net);
+            }
+            Local::Keep { blob, reply } => {
+                self.keep(blob, net);
+                reply(());
             }
         }
         self.pump_fetch(net);

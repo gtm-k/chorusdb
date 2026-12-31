@@ -1,6 +1,6 @@
 # How ChorusDB is used: load, start, ask, change
 
-**State on 2026-12-20.** ChorusDB is a program you can run. It serves files
+**State on 2026-12-31.** ChorusDB is a program you can run. It serves files
 to DuckDB, Polars or anything else that reads parts of a file over HTTP.
 The pieces run as separate programs, each with its own folder on disk, and
 have been tested that way on one machine. They have not yet been tried on
@@ -26,6 +26,7 @@ files, let DuckDB or Polars ask" (`DESIGN.md`, C7).
 | **Who may change it** | Only writers the operator has allowed. Each writer has a key of its own (`chorusdb keygen`) and signs everything it sends; the operator keeps the list (`chorusdb allow`, `deny`, `writers`). A stranger can change nothing and store nothing (section 3). | Private data: **reading is open** to anyone who can reach a node or the serving machine. Rights per file or per folder: an allowed writer may change any file. |
 | **Asking** | Any SQL DuckDB can run, and Polars data frames, against the address of your node. Joins across many tables work. A node lists its files, also the way an S3 bucket does, so patterns like `s3://latest/sales/*.parquet` work. | See section 4: nothing is missing for a person who runs DuckDB or Polars. What is missing is a way in for tools that cannot use them. |
 | **Changing** | `chorusdb publish <folder>`: the folder becomes the next version while nodes keep running. `chorusdb add`, `replace` and `rm`: change single files without having the others; `chorusdb ls` lists the current version; `--dry-run` shows what would change and be sent. Only blocks the origin lacks are sent. A node keeps answering for each version it has read. Writers at the same moment do not undo each other. | Changing a row with SQL. Writing from DuckDB or Polars straight into the swarm. Removing old versions. Reading an old version on a node that never read it. See section 5. |
+| **Passing on a new file** | `chorusdb hand <file>`: a file goes to the node on this machine, and nodes on other machines read it from there by its hash, with nothing published. `publish`, `add` and `replace` give new blocks to the node on the writer's machine as well (section 5). | Finding a file that was handed over while the coordinator is stopped. Keeping it for good (publish it for that). `index` gives nothing to the node beside it. |
 | **Sharing** | Blocks, between nodes. A block that is on its way to one node is not fetched from the origin again by its neighbours. | Sharing computed answers, and asking another machine to compute. See section 6. |
 
 ---
@@ -481,6 +482,82 @@ What a small change really costs is measured in `DESIGN.md` (C11).
 In short: a change that makes a Parquet file's contents shift (a deleted
 row, a longer piece of text) changes almost every block of that file with
 today's fixed 1 MiB blocks, so the whole file is sent again.
+
+### When a node runs on the writer's machine
+
+Then `publish`, `add` and `replace` give it the new blocks too, and other
+nodes can read the new version from it instead of from the origin. The
+command looks for a node of the same swarm at `127.0.0.1:7979` and says
+what it handed over. `--node HOST:PORT` names another address, `--no-node`
+leaves it out.
+
+- The version is made as always: the origin must have every block before
+  it is signed. If the node stops answering on the way or is very slow, the
+  change goes through without it. If a node named with `--node` does not
+  answer at the start, the command says so and changes nothing.
+- The node is given at most half of what it may keep (`--cache-mb`). The
+  rest of a large change is read from the origin, as before.
+- This helps when the origin is far away or busy. Next to a fast origin
+  it changes little.
+
+### Handing a file over without publishing it
+
+A program, a person or an agent has made a file, and somebody else needs
+it now:
+
+```bash
+chorusdb hand result.parquet
+# /file/9be00f7eb30a8e04...a9ea1c/result.parquet
+```
+
+Pass the printed address on, in a message for example. Whoever gets it
+puts the address of their own node in front:
+
+```sql
+SELECT * FROM 'http://127.0.0.1:7979/file/9be00f7eb30a8e04...a9ea1c/result.parquet';
+```
+
+In Python:
+
+```python
+address = swarm.hand("result.parquet")        # on the machine that made it
+duckdb.read_parquet(swarm.handed(address))    # on the machine that needs it
+```
+
+Without this program, any tool that can send a file will do:
+
+```bash
+curl -T result.parquet http://127.0.0.1:7979/hand/result.parquet
+```
+
+What you should know:
+
+- **The address names the bytes, not a place.** The long part is a hash
+  of the file. A reader gets exactly that file or an error, whichever node
+  it came from. Change the file and hand it over again, and it has another
+  address.
+- **Nobody has signed it.** A version is signed by the swarm; an address
+  is as good as whoever sent it to you. No writer's key is needed to hand
+  a file over, because nothing in the swarm changes.
+- **It is not stored for good.** The file is in the cache of your node,
+  and of each node that has read it, until the room is needed for
+  something else. A node with a cache folder (`--cache`) still has it after
+  a restart, one without does not. When nobody has it any more, a reader is
+  told so (404). To keep it, publish it with `chorusdb add`.
+- **Anyone who can reach a node and knows the address can read it**, as
+  with everything here. It is in no list of files.
+- **The origin gets nothing.** The coordinator is needed: it knows who has
+  which block. If it does not answer, `hand` says so. A node that is asked
+  for a file it does not have itself then waits for the main system to come
+  back, for up to ten minutes.
+- **Up to half of what the node may keep** in one command (`--cache-mb`,
+  1024 unless said otherwise: 512 MiB).
+- **From this machine only.** A node takes files from programs that run
+  where it runs, whatever address it answers on (`SECURITY.md`).
+- A node started with `--no-sharing` takes none.
+
+Measured (`BENCHMARKS.md` 3.8) and checked with real DuckDB by
+`examples/handover/check.py`. How it works: `DESIGN.md` C15 and 7.9.
 
 ---
 

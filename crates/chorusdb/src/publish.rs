@@ -185,7 +185,7 @@ fn reject_store(dir: &Path) -> io::Result<()> {
 
 /// Check the resolved ancestors too: a link may point directly to one
 /// file or subfolder inside a store.
-fn outside_store(path: &Path) -> io::Result<()> {
+pub(crate) fn outside_store(path: &Path) -> io::Result<()> {
     let resolved = path.canonicalize()?;
     for dir in resolved.ancestors().skip(usize::from(!resolved.is_dir())) {
         reject_store(dir)?;

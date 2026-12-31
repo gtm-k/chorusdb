@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,7 +16,7 @@ use std::sync::{mpsc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{content, http, Folder};
+use common::{content, http, put, send, Folder};
 
 const CHORUSDB: &str = env!("CARGO_BIN_EXE_chorusdb");
 /// The program cuts files into blocks of this size.
@@ -1059,6 +1059,17 @@ fn files_left_at_a_web_address_are_indexed_and_read_through_nodes() {
     assert_serves(first.http(), "/latest/", &[("late.bin", changed.clone())]);
     assert_eq!(status(first.http(), "current version"), 4);
 
+    // A file handed over goes from node to node here too. It lies at no
+    // address, and nobody goes looking for it there.
+    let asked = web.sent();
+    let made = Folder::new("sp-web-made", &[("made.bin", content(9, MIB + 1)), ("again.parquet", files[0].1.clone())]);
+    for (name, bytes) in [("made.bin", &content(9, MIB + 1)), ("again.parquet", &files[0].1)] {
+        let (ok, said) = hand(&first, &[path(&made.0.join(name))]);
+        assert!(ok, "{said}");
+        assert!(http(second.http(), "GET", said.trim_end(), &[]).body == *bytes, "{name}");
+    }
+    assert_eq!(web.sent(), asked);
+
     // Taking a file out and listing work as in any swarm.
     let (ok, said) = chorusdb(&serving, &["rm", "small.csv"]);
     assert!(ok && said.contains("published version 5") && said.contains("removed: small.csv"), "{said}");
@@ -1291,4 +1302,276 @@ fn a_repeat_publish_restores_a_lost_block_without_advancing_the_version() {
     let reader = node(&serving, None);
     assert_serves(reader.http(), "/latest/", &files);
     assert_eq!(status(reader.http(), "current version"), 1);
+}
+
+/// `chorusdb hand <args>` to the node with its door at `node`.
+fn hand(node: &Program, args: &[&str]) -> (bool, String) {
+    let door = node.http().to_string();
+    run(&[&["hand"], args, &["--node", &door]].concat())
+}
+
+#[test]
+fn a_file_handed_over_is_read_on_other_nodes_and_is_in_no_version() {
+    let data = Folder::new("sp-hand-data", &[("first.csv", content(1, 900))]);
+    let store = Folder::new("sp-hand-store", &[]);
+    let made =
+        [("result.parquet", content(70, 3 * MIB + 77)), ("two words+é.bin", content(71, 5000)), ("none", vec![])];
+    let out = Folder::new("sp-hand-out", &made);
+    let serving = serve(Some(&data.0), &store.0, "127.0.0.1:0");
+    let blocks = store.0.join("blocks");
+    let stored = count_files(&blocks);
+    let (maker, neighbour, third) = (node(&serving, None), node(&serving, None), node(&serving, None));
+
+    // One address for each file, in the order given.
+    let files: Vec<PathBuf> = made.iter().map(|(name, _)| out.0.join(name)).collect();
+    let (ok, said) = hand(&maker, &files.iter().map(|file| path(file)).collect::<Vec<_>>());
+    assert!(ok, "{said}");
+    let addresses: Vec<&str> = said.lines().collect();
+    assert_eq!(addresses.len(), 3, "{said}");
+    assert!(addresses[1].ends_with("/two%20words%2B%C3%A9.bin"), "{said}");
+    for (address, (_, bytes)) in addresses.iter().zip(&made) {
+        let answer = http(neighbour.http(), "GET", address, &[]);
+        assert_eq!(answer.status, 200, "{address}");
+        assert!(answer.body == *bytes, "{address} is not the file");
+    }
+    // Every byte came from the maker's node; none is at the origin.
+    assert_eq!(status(neighbour.http(), "bytes fetched from the origin"), 0);
+    assert!(stored > 0);
+    assert_eq!(count_files(&blocks), stored);
+    assert_eq!(status(maker.http(), "files handed over on this machine"), 3);
+
+    // It reads like any file: parts, a tag, a question about its size.
+    let (big, bytes) = (addresses[0], &made[0].1);
+    let range = format!("bytes={}-{}", MIB - 5, MIB + 5);
+    let part = http(neighbour.http(), "GET", big, &[("Range", &range)]);
+    assert_eq!((part.status, &part.body[..]), (206, &bytes[MIB - 5..=MIB + 5]));
+    let tag = part.header("etag").unwrap().to_string();
+    assert!(big.contains(tag.trim_matches('"')), "{tag} {big}");
+    assert_eq!(http(neighbour.http(), "GET", big, &[("If-Match", &tag)]).status, 200);
+    assert_eq!(http(neighbour.http(), "GET", big, &[("If-Match", &format!("\"{}\"", "0".repeat(64)))]).status, 412);
+    let size = http(neighbour.http(), "HEAD", big, &[]);
+    assert_eq!((size.status, size.header("content-length")), (200, Some(&*bytes.len().to_string())));
+
+    // It is in no version, and the hash is what counts, not the name.
+    let listed = String::from_utf8(http(neighbour.http(), "GET", "/latest/", &[]).body).unwrap();
+    assert!(listed.contains("first.csv") && !listed.contains("result"), "{listed}");
+    let bare = big.rsplit_once('/').unwrap().0;
+    assert!(http(neighbour.http(), "GET", &format!("{bare}/called-otherwise"), &[]).body == *bytes);
+    assert!(http(neighbour.http(), "GET", bare, &[]).body == *bytes);
+
+    // The maker's node is gone: whoever has read the file passes it on.
+    maker.kill();
+    assert!(http(third.http(), "GET", big, &[]).body == *bytes);
+    // Nobody is left who has it: that is said, and soon.
+    neighbour.kill();
+    third.kill();
+    let late = node(&serving, None);
+    let began = Instant::now();
+    let answer = http(late.http(), "GET", big, &[]);
+    assert_eq!(answer.status, 404);
+    assert!(String::from_utf8_lossy(&answer.body).contains("no node that can be reached has this file"));
+    assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+
+    // Handed over again it has the same address, and `--as` names it.
+    let (ok, said) = hand(&late, &[path(&files[0]), "--as", "june/a.parquet"]);
+    assert_eq!((ok, said.trim_end()), (true, &*format!("{bare}/june/a.parquet")));
+    assert!(http(late.http(), "GET", big, &[]).body == *bytes);
+    // A node with a cache folder still has what it was handed after a restart.
+    let kept = Folder::new("sp-hand-cache", &[]);
+    let with_folder = node(&serving, Some(&kept.0));
+    let (ok, said) = hand(&with_folder, &[path(&files[1])]);
+    assert!(ok, "{said}");
+    with_folder.kill();
+    assert_eq!(http(late.http(), "GET", said.trim_end(), &[]).status, 404);
+    let _with_folder = node(&serving, Some(&kept.0));
+    // (It is ready a moment before the coordinator has heard what it holds.)
+    wait_for("the file on the restarted node", || http(late.http(), "GET", said.trim_end(), &[]).body == made[1].1);
+    // Nothing that is not a file's hash is taken for one.
+    let block = chorusdb::hex32(chorusdb_core::Hash::of(&bytes[..MIB]).as_bytes());
+    for wrong in
+        [format!("/file/{block}/x"), format!("/file/{}/x", "0".repeat(64)), "/file/abc/x".into(), "/file/".into()]
+    {
+        assert_eq!(http(late.http(), "GET", &wrong, &[]).status, 404, "{wrong}");
+    }
+}
+
+#[test]
+fn a_node_takes_only_what_it_should_and_only_from_its_own_machine() {
+    let data = Folder::new("sp-take-data", &[("first.csv", content(1, 900))]);
+    let store = Folder::new("sp-take-store", &[]);
+    let serving = serve(Some(&data.0), &store.0, "127.0.0.1:0");
+    let swarm = ["node", "--join", serving.fact("join"), "--key", serving.fact("key")];
+    let door = Program::start(&[&swarm[..], &["--http", "0.0.0.0:0", "--cache-mb", "4"]].concat());
+    let port = door.http().port();
+    let here = SocketAddr::from(([127, 0, 0, 1], port));
+    let took = |what: &str| status(here, &format!("{what} handed over on this machine"));
+    let host = here.to_string();
+
+    let bytes = content(80, 3000);
+    let (len, hash) = (bytes.len().to_string(), chorusdb::hex32(chorusdb_core::Hash::of(&bytes).as_bytes()));
+    let refused = |target: &str, headers: &[(&str, &str)], body: &[u8], status: u16| {
+        let answer = send(here, "PUT", target, headers, body);
+        assert_eq!(answer.status, status, "{target} {headers:?}: {}", String::from_utf8_lossy(&answer.body));
+    };
+    let fine = [("Host", &*host), ("Content-Length", &*len)];
+    // A web page whose host name leads to this machine.
+    refused("/hand/a", &[("Host", "page.example:7979"), fine[1]], &bytes, 403);
+    refused(&format!("/block/{hash}"), &[("Host", "page.example"), fine[1]], &bytes, 403);
+    // The length is not known, or is too much (half of 4 MiB is the most).
+    refused("/hand/a", &fine[..1], &[], 411);
+    refused("/hand/a", &[fine[0], ("Transfer-Encoding", "chunked")], b"1\r\na\r\n0\r\n\r\n", 411);
+    let much = content(81, 2 * MIB + 1);
+    refused("/hand/a", &[fine[0], ("Content-Length", &much.len().to_string())], &much, 413);
+    // Not a place, a name or a hash.
+    refused("/latest/first.csv", &fine, &bytes, 404);
+    refused("/block/abc", &fine, &bytes, 404);
+    refused("/hand/", &fine, &bytes, 400);
+    refused("/hand/../key", &fine, &bytes, 400);
+    // A block that is not what its name says, and bodies that end early.
+    refused(&format!("/block/{}", "0".repeat(64)), &fine, &bytes, 400);
+    refused(&format!("/block/{hash}"), &fine, &bytes[..2999], 400);
+    refused("/hand/a", &fine, &bytes[..2999], 400);
+    assert_eq!(http(here, "POST", "/hand/a", &[("Content-Length", "0")]).status, 405);
+    assert_eq!(http(here, "OPTIONS", "/hand/a", &[]).status, 405);
+    assert_eq!((took("files"), took("bytes")), (0, 0));
+
+    // By another address of this machine: it is still this machine.
+    let mut before = (0, 0);
+    let outward =
+        std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|_| s.local_addr()));
+    if let Some(ip) = outward.ok().map(|a| a.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified()) {
+        // (That a sender on another machine is refused is in python/check.py,
+        // which can choose the address it sends from.)
+        let there = SocketAddr::new(ip, port);
+        assert_eq!(put(there, "/hand/a", &bytes).status, 201);
+        assert_eq!(http(there, "GET", "/latest/first.csv", &[]).status, 200);
+        before = (1, bytes.len() as u64);
+    }
+
+    // As much as it takes, from a sender that waits to be asked for it.
+    let full = content(82, 2 * MIB);
+    let mut stream = std::net::TcpStream::connect(here).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let head = format!(
+        "PUT /hand/full HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        full.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut go_on = [0u8; 25];
+    stream.read_exact(&mut go_on).unwrap();
+    assert_eq!(&go_on, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(&full).unwrap();
+    // The connection can be used again after it.
+    stream.write_all(format!("GET /version HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut said = String::new();
+    stream.read_to_string(&mut said).unwrap();
+    assert!(said.starts_with("HTTP/1.1 201 Created") && said.contains("HTTP/1.1 200 OK"), "{said}");
+    let address = said.lines().find_map(|line| line.strip_prefix("Location: ")).unwrap();
+    assert!(http(here, "GET", address, &[]).body == full);
+    assert_eq!((took("files"), took("bytes")), (before.0 + 1, before.1 + 2 * MIB as u64));
+
+    // A node that does not share takes nothing: nobody could read it there.
+    let alone = Program::start(&[&swarm[..], &["--http", "127.0.0.1:0", "--no-sharing"]].concat());
+    assert_eq!(put(alone.http(), "/hand/a", &bytes).status, 409);
+    let file = Folder::new("sp-take-out", &[("a.bin", bytes.clone()), ("much.bin", much)]);
+    let (ok, said) = hand(&alone, &[path(&file.0.join("a.bin"))]);
+    assert!(!ok && said.contains("--no-sharing"), "{said}");
+    let (ok, said) = hand(&door, &[path(&file.0.join("much.bin"))]);
+    assert!(!ok && said.contains("2097153 bytes") && said.contains("--cache-mb"), "{said}");
+    // Two files that fit one by one, but would drive each other out: neither.
+    let pair = Folder::new("sp-take-pair", &[("a", content(83, 2 * MIB - 5)), ("b", content(84, 6))]);
+    let before = (took("files"), took("bytes"));
+    let (ok, said) = hand(&door, &[path(&pair.0.join("a")), path(&pair.0.join("b"))]);
+    assert!(!ok && said.contains("2097153 bytes together") && !said.contains("/file/"), "{said}");
+    assert_eq!((took("files"), took("bytes")), before);
+    // Nor does the program hand over what is in a store: its key is there.
+    let (ok, said) = hand(&door, &[path(&store.0.join("key"))]);
+    assert!(!ok && said.contains("store"), "{said}");
+
+    // The coordinator is gone: the file is kept, but nobody can be told.
+    serving.kill();
+    let (ok, said) = hand(&door, &[path(&file.0.join("a.bin"))]);
+    assert!(!ok && said.contains("the coordinator does not answer"), "{said}");
+}
+
+/// Something that says it is a node of the swarm with this key and goes
+/// away when it is given a block.
+fn a_node_that_fails(key: &str) -> SocketAddr {
+    let door = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = door.local_addr().unwrap();
+    let said = format!("swarm: {key}\ntakes: 1000000000\n");
+    thread::spawn(move || {
+        for stream in door.incoming() {
+            let mut stream = stream.unwrap();
+            let mut asked = [0u8; 4096];
+            let n = stream.read(&mut asked).unwrap_or(0);
+            if asked[..n].starts_with(b"GET /hand ") {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}", said.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                let _ = stream.read(&mut asked); // the first block, or its start
+            }
+        }
+    });
+    addr
+}
+
+#[test]
+fn what_is_published_can_be_read_from_the_node_next_to_the_writer() {
+    let data = Folder::new("sp-near-data", &[("first.csv", content(1, 900))]);
+    let store = Folder::new("sp-near-store", &[]);
+    // A far origin, so that which source a node prefers does not hang on chance.
+    let far = ["--origin-delay-ms", "150"];
+    fs::write(store.0.join("writers"), format!("{}  the tests\n", test_writer().1)).unwrap();
+    let args = ["serve", path(&data.0), "--store", path(&store.0), "--listen", "127.0.0.1:0"];
+    let serving = Program::start(&[&args[..], &far].concat());
+    let (near, neighbour) = (node(&serving, None), node(&serving, None));
+    assert_eq!(http(neighbour.http(), "GET", "/latest/first.csv", &[]).status, 200);
+    let door = near.http().to_string();
+    let made = [content(90, 6 * MIB + 5), content(91, 6 * MIB + 6), content(92, 3 * MIB)];
+    let out = Folder::new(
+        "sp-near-out",
+        &[("a.bin", made[0].clone()), ("b.bin", made[1].clone()), ("c.bin", made[2].clone())],
+    );
+    let file = |name: &str| out.0.join(name).to_str().unwrap().to_string();
+    let count = |line: &str| status(neighbour.http(), line);
+
+    // The node named is not one, or is one of another swarm: nothing is done.
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let stranger = a_node_that_fails(&"ab".repeat(32)).to_string();
+    for (wrong, why) in [(&nobody, "no node takes files at"), (&stranger, "is in another swarm")] {
+        let (ok, said) = chorusdb(&serving, &["add", &file("a.bin"), "--node", wrong]);
+        assert!(!ok && said.contains(why), "{said}");
+    }
+    assert_eq!(http(neighbour.http(), "GET", "/version", &[]).body, b"1\n");
+
+    // A dry run gives nothing to anyone.
+    let (ok, said) = chorusdb(&serving, &["add", &file("a.bin"), "--node", &door, "--dry-run"]);
+    assert!(ok && !said.contains("handed"), "{said}");
+    assert_eq!(status(near.http(), "bytes handed over on this machine"), 0);
+
+    // Seven blocks, the file's list and the new list of files.
+    let (ok, said) = chorusdb(&serving, &["add", &file("a.bin"), "--node", &door]);
+    assert!(ok && said.contains("published version 2") && said.contains("also handed 9 blocks"), "{said}");
+    let from_origin = count("bytes fetched from the origin");
+    assert!(http(neighbour.http(), "GET", "/latest/a.bin", &[]).body == made[0]);
+    let asked_of_it = count("bytes fetched from the origin") - from_origin;
+    assert!(asked_of_it <= 2 * MIB as u64, "{asked_of_it} bytes came from the far origin all the same");
+    // The version holds without that node: the origin has it all.
+    near.kill();
+    let late = node(&serving, None);
+    assert!(http(late.http(), "GET", "/v/2/a.bin", &[]).body == made[0]);
+
+    // A node that goes away while it is given blocks does not stop a publish.
+    let failing = a_node_that_fails(serving.fact("key")).to_string();
+    let (ok, said) = chorusdb(&serving, &["add", &file("b.bin"), "--node", &failing]);
+    assert!(ok && said.contains("published version 3") && said.contains("took no more"), "{said}");
+    assert!(http(neighbour.http(), "GET", "/latest/b.bin", &[]).body == made[1]);
+
+    // A node with little room is given what fits, and the rest is at the origin.
+    let small = ["node", "--join", serving.fact("join"), "--key", serving.fact("key"), "--http", "127.0.0.1:0"];
+    let small = Program::start(&[&small[..], &["--cache-mb", "4"]].concat());
+    let (ok, said) = chorusdb(&serving, &["add", &file("c.bin"), "--node", &small.http().to_string()]);
+    assert!(ok && said.contains("were too much for that node"), "{said}");
+    assert!(http(neighbour.http(), "GET", "/latest/c.bin", &[]).body == made[2]);
+    assert_eq!(count("blocks that failed their check"), 0);
 }

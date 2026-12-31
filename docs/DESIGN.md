@@ -645,6 +645,39 @@ elsewhere use an established library.
   open, so whoever can reach a node can read what it fetched, with or
   without a key to the bucket.
 
+### C15. A new file need not go through the origin to reach a neighbour
+
+- **Brief (decision 4, and "cache = seed"):** the origin holds every chunk
+  of a version, and a client serves what it has *fetched*. So a chunk
+  somebody has just made is at the origin first and nowhere else, and the
+  machine that made it is the one place nobody can read it from.
+- **Why it matters:** a group of agents, or of machines, that work side by
+  side pass on what they make. With the main system 50 Mbit/s away, a
+  neighbour waited 21 s for a 60 MB file that lay on the machine next to
+  it (`BENCHMARKS.md` 3.8): up the slow link once and down it once.
+- **Built:** a node keeps blobs that a program on its own machine gives
+  it, and offers them like any it fetched (7.9). Two things use that:
+  1. *Publishing* gives new blobs to the node beside the writer as well as
+     to the origin. Decision 4 holds as briefed. The coordinator signs
+     when the origin has everything, and the second trip is saved.
+  2. *Handing over by name* leaves the origin and the coordinator's
+     signature out. The name of a file's list of blocks says which bytes
+     are meant (decision 1), so a name passed from one program to another
+     is enough to read the file from whoever has it.
+- **Why not sign first and upload later?** That would give the short wait
+  to published versions too, and break the promise that a version, once
+  signed, can be read. The writer's machine could be switched off with
+  the only copy. Those who can live without the promise say so by handing
+  over instead of publishing.
+- **What handing over gives up:** the file is in no version, nobody vouches
+  for it but whoever passed on the name, and it lasts as long as a cache
+  keeps it. It is an error to need it later and not have published it,
+  and the message to a reader says so.
+- **What it does not give up:** every byte is checked against its name, on
+  every node, as always. No message between nodes is new.
+- **What it still needs:** the coordinator, as the directory of who has
+  which block. Without it a node cannot find its neighbour's file.
+
 ---
 
 ## 2. Open questions (I picked a default for each so work could continue)
@@ -841,6 +874,7 @@ The brief's three, plus the ones it implies (marked +).
 | writer → origin | `Get{catalog of the current version}` (the ordinary block request) | small | `chorusdb add`, `replace`, `rm`, `ls`: a change to named files is made on the current list of files, which the writer does not have |
 | node → serving program | register `port` → `id`; resolve `id` → address + | tiny | the address book (C12). Not a node message: a separate, fixed-format exchange on the coordinator's port |
 | node → serving program | note → a short text + | tiny | the web address a swarm's files are read from, if they stay at one (C14), and whether to ask first and to sign in there. Same exchange as the address book |
+| program → node on its machine | HTTP `PUT` of a file or of one blob → where to read it + | bulk | C15 only, never between machines: what was just made here is offered to other nodes from here |
 | node → web address | HTTP `GET` with `Range: bytes=a-b` → those bytes + | bulk | C14 only: a block of a file, fetched where the file already lies instead of from the origin. Signed, if it is a private bucket (7.8) |
 | indexer → web address | HTTP `GET` of a whole file; a list request in the form S3 uses + | bulk | C14 only: `chorusdb index` reads each file once to work out its list of blocks |
 | node → origin | `GetIfIdle` for a block of a file → `Busy`, or `Missing` ("not here: fetch it at the address") + | tiny | C14 only, and only where the operator said what the address can send: the origin counts what nodes fetch there and answers "busy" in the address's stead. No new message: the two answers already existed |
@@ -1193,6 +1227,46 @@ is what differs.
   and `ls` work: they only touch lists.
 - **The status page** names the address, counts the bytes fetched from
   it, the blocks it could not supply, and shows the last problem there.
+
+### 7.9 Files made on a node's own machine (`chorusdb hand`)
+
+Why: C15. A program on the machine gives a file, or single blobs, to the
+node there. (`chorusdb::http` takes them, `chorusdb::hand` sends them.)
+
+- **`PUT /hand/<name>`, a file.** The door cuts the body into 1 MiB blocks
+  as `publish` would, and hands each to the client as it comes in
+  (`Local::Keep`), so a large file is never held in memory whole. Then the
+  file's list of blocks. The client stores each like a blob it fetched and
+  sends the directory `Have`. The answer is `/file/<name of the list>/…`.
+- **`PUT /block/<name>`, one blob.** For a publisher. It is kept only if
+  its bytes have that name. The publisher sends each blob here just before
+  it sends it to the origin, and waits until the node has the last one
+  before it asks for the new version, so that the directory usually names
+  this node by the time anyone hears of the version. (If it does not yet,
+  a reader goes to the origin, as before.) The sending is done on a thread
+  of its own. If the node fails, or keeps the publish waiting for 20
+  seconds in all, it is given no more and the publish goes on without it.
+- **`GET /file/<name>/…`** reads a file by the name of its list, on any
+  node: the list is fetched and checked like any blob, then the blocks it
+  names. No head and no catalog are involved, so the coordinator is asked
+  only who has the blobs.
+- **The answer to a hand-over waits for the coordinator.** The node asks
+  it for the head, which it sends after the `Have`s on the same
+  connection. The coordinator takes messages in the order they were sent,
+  so its reply shows that the directory is up to date. Whoever is given
+  the address can use it at once.
+- **Half the cache is the most** for one file, and for one publish. What is
+  handed over is evicted like anything else, least recently used first,
+  and one file should not drive out everything the node had.
+- **Only from this machine:** the sender's address must be a loopback
+  address or the very address the node was reached at, and the `Host` it names must be `localhost` or a number (a web
+  page can make its own host name lead to 127.0.0.1). A page that names
+  the number itself is stopped by its browser: before a `PUT` to another
+  site it sends `OPTIONS`, and the door answers 405.
+- **When nobody has it:** the directory names no one, the origin says
+  `Missing`, and the reader gets 404 with the reason, in about one round
+  trip. While the coordinator and the origin do not answer, there is no
+  such answer: the node keeps trying until the reader's patience ends.
 
 ---
 

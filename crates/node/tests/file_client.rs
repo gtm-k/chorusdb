@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chorusdb_core::{Hash, Head, Signer, VerifiedBlob};
 use chorusdb_net::{Message, Micros, Net, Node, NodeId, SourceEntry, Work};
@@ -61,7 +61,7 @@ impl Link {
     }
 }
 
-fn start(store: Memory, budget_bytes: u64) -> (Client, Link) {
+fn start(store: impl Store + 'static, budget_bytes: u64) -> (Client, Link) {
     let cfg = ClientConfig {
         origin: ORIGIN,
         coordinator: COORDINATOR,
@@ -237,4 +237,101 @@ fn a_restarted_node_trims_its_store_before_advertising_it() {
     assert_eq!(net.sent, [Message::Join]);
     client.on_message(3, Message::Get { name: blob.name() }, &mut net);
     assert_eq!(net.sent.last(), Some(&Message::Missing { name: blob.name() }));
+}
+
+fn blob(fill: u8, len: usize) -> VerifiedBlob {
+    VerifiedBlob::seal(Arc::from(vec![fill; len]))
+}
+
+fn keep(client: &mut Client, net: &mut Link, blob: &VerifiedBlob) {
+    let (tx, rx) = mpsc::channel();
+    let request = Local::Keep { blob: blob.clone(), reply: Box::new(move |()| tx.send(()).unwrap()) };
+    client.on_local(Box::new(request), net);
+    rx.try_recv().expect("kept at once");
+}
+
+#[test]
+fn a_blob_made_on_this_machine_is_announced_and_served() {
+    let (mut client, mut net) = start(Memory::new(), 100);
+    let made = blob(1, 40);
+    net.sent.clear();
+    keep(&mut client, &mut net, &made);
+    assert_eq!(net.sent, [Message::Have { names: vec![made.name()] }]);
+    net.sent.clear();
+    client.on_message(7, Message::Get { name: made.name() }, &mut net);
+    assert_eq!(net.sent, [Message::Blob { name: made.name(), bytes: made.share() }]);
+    let read = net.read(&mut client, &[made.name()]);
+    assert_eq!(read.try_recv().unwrap().unwrap()[0].bytes(), made.bytes());
+}
+
+#[test]
+fn a_blob_made_here_while_it_is_being_fetched_ends_every_wait_for_it() {
+    let (mut client, mut net) = start(Memory::new(), 100);
+    let made = blob(1, 40);
+    let name = made.name();
+    let read = net.read(&mut client, &[name]);
+    assert!(net.sent.contains(&Message::GetIfIdle { name }));
+    client.on_message(7, Message::Get { name }, &mut net); // held until the blob is here
+    net.sent.clear();
+    keep(&mut client, &mut net, &made);
+    assert_eq!(read.try_recv().unwrap().unwrap()[0].bytes(), made.bytes());
+    assert!(net.sent.contains(&Message::Blob { name, bytes: made.share() }));
+    // The origin's answer comes after all. It does not have the blob, and
+    // that takes nothing away.
+    client.on_message(ORIGIN, Message::Missing { name }, &mut net);
+    client.on_message(COORDINATOR, no_holders(name), &mut net);
+    let again = net.read(&mut client, &[name]);
+    assert_eq!(again.try_recv().unwrap().unwrap()[0].bytes(), made.bytes());
+}
+
+/// A cache folder whose files can be deleted from outside.
+#[derive(Clone, Default)]
+struct Folder(Arc<Mutex<Memory>>);
+
+impl Store for Folder {
+    fn size(&self, name: &Hash) -> Option<u64> {
+        self.0.lock().unwrap().size(name)
+    }
+    fn list(&self) -> Vec<(Hash, u64)> {
+        self.0.lock().unwrap().list()
+    }
+    fn put(&mut self, blob: &VerifiedBlob) -> bool {
+        self.0.lock().unwrap().put(blob)
+    }
+    fn get(&mut self, name: &Hash) -> Option<VerifiedBlob> {
+        self.0.lock().unwrap().get(name)
+    }
+    fn remove(&mut self, name: &Hash) {
+        self.0.lock().unwrap().remove(name)
+    }
+}
+
+#[test]
+fn a_blob_handed_over_again_replaces_one_that_was_lost_from_the_folder() {
+    let folder = Folder::default();
+    let (mut client, mut net) = start(folder.clone(), 100);
+    let made = blob(1, 40);
+    keep(&mut client, &mut net, &made);
+    *folder.0.lock().unwrap() = Memory::new(); // somebody empties the folder
+    keep(&mut client, &mut net, &made);
+    net.sent.clear();
+    client.on_message(7, Message::Get { name: made.name() }, &mut net);
+    assert_eq!(net.sent, [Message::Blob { name: made.name(), bytes: made.share() }]);
+}
+
+#[test]
+fn blobs_made_here_go_like_any_other_when_the_room_is_needed() {
+    let (mut client, mut net) = start(Memory::new(), 100);
+    let (a, b, c) = (blob(1, 40), blob(2, 40), blob(3, 40));
+    keep(&mut client, &mut net, &a);
+    keep(&mut client, &mut net, &b);
+    keep(&mut client, &mut net, &a); // handed over once more: used just now
+    net.sent.clear();
+    keep(&mut client, &mut net, &c);
+    assert!(net.sent.contains(&Message::Dropped { names: vec![b.name()] }), "{:?}", net.sent);
+    for (blob, held) in [(&a, true), (&b, false), (&c, true)] {
+        net.sent.clear();
+        client.on_message(7, Message::Get { name: blob.name() }, &mut net);
+        assert_eq!(matches!(net.sent[..], [Message::Blob { .. }]), held);
+    }
 }

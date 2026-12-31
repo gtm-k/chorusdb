@@ -231,6 +231,37 @@ over several files, or a tool that does not send the tag back (Polars),
 can meet the new version in the middle. A node keeps answering at
 `/v/<number>/` for each version it has read since it started.
 
+### Passing a new file straight to a neighbour
+
+A program that has just worked something out can give it to the others
+without waiting for the main system. `hand` gives a file to the node on
+this machine and prints an address for it:
+
+```bash
+chorusdb hand result.parquet
+```
+
+Send that address (`/file/<hash>/result.parquet`) to whoever needs the
+file. On any machine with a node of the same swarm it is read from that
+node:
+
+```sql
+SELECT * FROM 'http://127.0.0.1:7979/file/<hash>/result.parquet';
+```
+
+The bytes come from your machine and are checked on the way. Nothing goes
+to the origin and no version is made, so the file is there only while a
+node keeps it. In a test with a main system 50 Mbit/s away, a neighbour
+had its answer from a new 60 MB file 0.8 s after it was ready. Published
+and read from the origin it took 21 s
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md), 3.8).
+
+`publish`, `add` and `replace` use the same way: new blocks go to the
+origin as always, and to the node on the writer's machine too, so that
+neighbours can read the new version from there (12 s in the same test).
+
+### From other formats
+
 If your data is CSV, JSON or in a database, `examples/load` turns it into
 sorted Parquet and publishes it. All of this, step by step, is in
 [docs/USAGE.md](docs/USAGE.md).
@@ -338,12 +369,15 @@ they read, which is what ChorusDB already passes between nodes.
   Parquet file re-sends nearly all of that file, because the file's bytes
   shift ([docs/DESIGN.md](docs/DESIGN.md), C11).
 - **One coordinator and one origin.** While the coordinator is stopped,
-  no question can start at `/latest` and no change can be published.
+  no question can start at `/latest`, no change can be published and
+  nodes cannot find new files at each other's.
   While the origin is stopped, a block that no node has kept cannot be
   read.
 - **Nothing is ever erased.** The serving machine keeps every version
   for good. The one exception: with files left at a web address, a file
   overwritten there takes its old version with it.
+- **A file handed over is not stored for good.** It is there while some
+  node keeps it in its cache. To keep it, publish it.
 - **A node reads only the versions it has seen.** `/v/<number>/` works
   for the current version and for each version the node read while that
   version was current. A node that joined or restarted later answers
@@ -382,7 +416,7 @@ they read, which is what ChorusDB already passes between nodes.
 | `crates/chorusdb` | The `chorusdb` program and the HTTP and S3-style door |
 | `crates/engine`, `crates/experiments` | The first prototype's tiny query engine and the simulated experiments |
 | `python` | The Python helper |
-| `examples` | Checks with real DuckDB and Polars: loading, 22 questions with joins, patterns, a group of agents |
+| `examples` | Checks with real DuckDB and Polars: loading, 22 questions with joins, patterns, a private bucket, passing a file to a neighbour, a group of agents |
 | `benchmarks` | The standard workloads and how to run them again |
 | `results` | The raw result files behind every chart |
 

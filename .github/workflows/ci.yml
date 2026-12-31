@@ -72,6 +72,8 @@ jobs:
         run: python3 examples/patterns/check.py --chorusdb target/release/chorusdb
       - name: A private bucket that checks every signature
         run: python3 examples/private/check.py --chorusdb target/release/chorusdb
+      - name: A new file passed on, with the main system far away
+        run: python3 examples/handover/check.py --chorusdb target/release/chorusdb
       - name: The Python helper
         run: python3 python/check.py --chorusdb target/release/chorusdb
       - name: The Python helper installs the way the README says

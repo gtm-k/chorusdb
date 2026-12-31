@@ -531,13 +531,13 @@ fn read_line(input: &mut impl BufRead) -> io::Result<String> {
 
 /// What stands before the body of an answer.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Head {
-    code: u16,
+pub(crate) struct Head {
+    pub(crate) code: u16,
     /// The body's length, if the server said it.
-    length: Option<u64>,
+    pub(crate) length: Option<u64>,
     chunked: bool,
     /// The connection ends with this answer.
-    close: bool,
+    pub(crate) close: bool,
     /// First and last byte of the part sent, if the server said it.
     part: Option<(u64, u64)>,
     location: Option<String>,
@@ -550,7 +550,7 @@ fn parse_part(value: &str) -> Option<(u64, u64)> {
     Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
 }
 
-fn read_head(input: &mut impl BufRead) -> io::Result<Head> {
+pub(crate) fn read_head(input: &mut impl BufRead) -> io::Result<Head> {
     loop {
         let first = read_line(input)?;
         let mut parts = first.split_whitespace();

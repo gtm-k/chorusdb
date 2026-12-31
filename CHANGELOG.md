@@ -18,6 +18,19 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
   stays open: whoever can reach a node can read what it fetched, with or
   without a key to the bucket. Tested against an S3 server on one machine,
   not yet against a cloud provider. From Python: `join(..., sign_in=True)`.
+- **Pass a new file straight to a neighbour.** `chorusdb hand <file>` gives
+  a file to the node on your machine and prints an address. On any
+  machine with a node of the same swarm the file is read at that address
+  from yours, without going through the origin. The address contains the
+  file's hash, so a reader gets exactly that file. It is not published and
+  not kept for good. With the main system 50 Mbit/s away, a neighbour had
+  its answer from a new 60 MB file after 0.8 s instead of 21 s. From
+  Python: `hand` and `handed`.
+- **A new version can be read from the writer's machine.** If a node of the
+  same swarm runs there, `publish`, `add` and `replace` give it the new
+  blocks as well as the origin (12 s instead of 21 s in the same test).
+  They look for it at `127.0.0.1:7979`; `--node` names another address and
+  `--no-node` turns this off.
 
 ### Fixed
 

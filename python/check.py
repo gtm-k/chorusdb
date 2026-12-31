@@ -5,10 +5,11 @@
 
 Makes a small folder, serves it with `chorusdb serve`, joins it twice with
 `chorusdb.join`, and checks DuckDB, Polars, the file list, the counters,
-and that a pinned version stays put when a new one is published.
+that a pinned version stays put when a new one is published, and that a
+file handed to one node is read through the other.
 Needs the `duckdb` and `polars` Python packages.
 """
-import argparse, os, subprocess, sys, tempfile, time, urllib.request
+import argparse, http.client, os, socket, subprocess, sys, tempfile, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -22,6 +23,13 @@ def main():
     ap.add_argument("--port", type=int, default=7700, help="port of the coordinator; the origin takes the next")
     args = ap.parse_args()
     bad = []
+
+    def refused(what, call, why):
+        try:
+            got = f"no error, but {call()!r}"
+        except chorusdb.ChorusError as e:
+            got = why if why in str(e) else str(e)
+        check(what, got, why)
 
     def check(what, got, want):
         print(f"  {'ok ' if got == want else 'WRONG'} {what}" + ("" if got == want else f": got {got!r}, wanted {want!r}"))
@@ -96,6 +104,38 @@ def main():
                 request = urllib.request.Request(one.url("five.parquet"), headers={"If-Match": tag, "Range": "bytes=4-"})
                 with urllib.request.urlopen(request, timeout=10) as answer:
                     check("a tagged range still reads the original file", (answer.status, answer.read()), (206, original[4:]))
+
+                # A file made on one machine is read on another, without a version.
+                made = f"{tmp}/made here, ä.parquet"
+                make.execute(f"COPY (SELECT i AS n FROM range(100000) t(i)) TO '{made}' (FORMAT parquet)")
+                address = one.hand(made)
+                check("a file handed over has an address with its name", address.split("/")[1::2],
+                      ["file", "made%20here%2C%20%C3%A4.parquet"])
+                check("it is read through the second node",
+                      con.execute(f"SELECT count(*), sum(n) FROM '{two.handed(address)}'").fetchall(), [(100000, 4999950000)])
+                check("under a name of one's own", one.hand(made, "b.parquet"), address.rsplit("/", 1)[0] + "/b.parquet")
+                check("and no version was made", (one.version(), len(one.files())), (2, 1 + len(by_year)))
+                large = f"{tmp}/large"
+                with open(large, "wb") as f:
+                    f.truncate(600 << 20)
+                refused("a file too large for the node is refused, with the reason", lambda: one.hand(large), "at most 536870912")
+                refused("so is a name that cannot be one", lambda: one.hand(made, "../x"), "cannot be the name of a file")
+                refused("an address that is not one is refused", lambda: two.handed("https://elsewhere/x"), "is not the address")
+                refused("so is one with more in it than an address has",
+                        lambda: two.handed(address + "' UNION SELECT 1 --"), "is not the address")
+                # A sender elsewhere, as the node sees it: it comes from an address that is neither the loopback
+                # nor the one the node was reached at.
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    try:
+                        s.connect(("192.0.2.1", 9))
+                        outward = s.getsockname()[0]
+                    except OSError:
+                        outward = "127.0.0.1"
+                if not outward.startswith("127."):
+                    sender = http.client.HTTPConnection(one.http, timeout=10, source_address=(outward, 0))
+                    sender.request("PUT", "/hand/x", b"some bytes")
+                    check("a node takes nothing from another machine", sender.getresponse().status, 403)
+                    sender.close()
 
                 again = chorusdb.attach(one.http)
                 check("attaching to a node that is already running", again.version(), 2)

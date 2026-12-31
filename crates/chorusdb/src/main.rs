@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use chorusdb::hand::{Near, USUAL_NODE};
 use chorusdb::local::{self, Options};
 use chorusdb::node::{self, NodeOptions};
 use chorusdb::publish::{publish_dir, BLOCK_SIZE};
@@ -82,6 +83,31 @@ Across machines (or several programs on one machine):
 
   --dry-run sends nothing and changes nothing: it says what would change
   and how much would be sent.
+
+  If a node of the same swarm runs on this machine, publish, add and
+  replace give it the new blocks as well, so that nodes nearby can read
+  the new version from it instead of from the origin. They look for it at
+  127.0.0.1:7979; --node HOST:PORT names another address, --no-node
+  leaves it out.
+
+Handing a file to other nodes without publishing it:
+
+  chorusdb hand <file>... [--as NAME] [--node HOST:PORT]
+
+    Give a file to the node on this machine (default 127.0.0.1:7979) and
+    print an address for it, /file/<hash>/<name>. Pass that on. On any
+    machine with a node of the same swarm, it is read from that node:
+
+      SELECT * FROM 'http://127.0.0.1:7979/file/<hash>/<name>';
+
+    The bytes come straight from this machine's node (or from one that has
+    read them since) and are checked: the address names exactly this file.
+    Nothing is sent to the origin and no version is made, so no writer's
+    key is needed, and nobody has signed the file: trust the address as far
+    as you trust who gave it to you. The file is there while a node keeps
+    it. To keep it for good, publish it with `chorusdb add`.
+    Works without this program too:
+      curl -T <file> http://127.0.0.1:7979/hand/<name>
 
 Files that stay where they already are (a bucket or a web server):
 
@@ -253,7 +279,31 @@ impl Args {
     /// The swarm to change, and the key to sign the change with.
     fn target(&mut self) -> Result<Target, String> {
         let (join, key) = self.swarm()?;
-        Ok(Target { join, key, writer: self.writer()? })
+        Ok(Target { join, key, writer: self.writer()?, near: None })
+    }
+
+    /// The node on this machine that new blocks are given to as well: the
+    /// one `--node` names, else the one at the usual address if there is
+    /// one of the swarm `key` there. None with `--no-node`.
+    fn near(&mut self, key: PublicKey) -> Result<Option<Near>, String> {
+        let named = self.value("--node")?;
+        if self.flag("--no-node") {
+            return if named.is_some() { Err("--node or --no-node: not both".into()) } else { Ok(None) };
+        }
+        let Some(text) = named else {
+            // Nobody asked for it: whatever answers there may be something else.
+            let usual = USUAL_NODE.parse().map_err(|_| "no usual address")?;
+            return Ok(Near::at(usual).ok().filter(|near| near.swarm == key));
+        };
+        let near = node_at("--node", &text)?;
+        if near.swarm != key {
+            return Err(format!(
+                "the node at {} is in another swarm (its key is {})",
+                near.addr(),
+                hex32(&near.swarm.0)
+            ));
+        }
+        Ok(Some(near))
     }
 
     /// The folder `chorusdb serve` keeps its things in.
@@ -420,6 +470,14 @@ fn args_address(name: &str, text: &str) -> Result<SocketAddr, String> {
         .ok_or(format!("{name}: {text:?} is not an address (HOST:PORT)"))
 }
 
+/// The node that answers at the address in `text`.
+fn node_at(name: &str, text: &str) -> Result<Near, String> {
+    let address = args_address(name, text)?;
+    Near::at(address).map_err(|e| {
+        format!("no node takes files at {address}: {e}. Is `chorusdb node` running on this machine? {name} says where")
+    })
+}
+
 /// Most files named one by one in a report; the rest are counted.
 const LISTED: usize = 20;
 
@@ -473,6 +531,19 @@ fn report(outcome: &Outcome, what: &str) {
         outcome.uploaded_blobs, outcome.total_blobs, outcome.uploaded_bytes, outcome.total_bytes
     );
     report_as(outcome, what, "published", &sent);
+    let Some(handed) = &outcome.handed else { return };
+    if handed.blobs > 0 {
+        println!(
+            "  also handed {} blocks ({} bytes) to the node on this machine ({}): other nodes can read them there",
+            handed.blobs, handed.bytes, handed.node
+        );
+    }
+    if handed.left_out > 0 {
+        println!("  {} blocks were too much for that node: other nodes get them from the origin", handed.left_out);
+    }
+    if let Some(why) = &handed.problem {
+        println!("  the node at {} took no more: {why}. The version is complete without it", handed.node);
+    }
 }
 
 /// Refuse to send file data to a swarm that reads its files from a web
@@ -563,8 +634,39 @@ fn run_index(mut args: Args) -> Result<(), String> {
     Ok(())
 }
 
+fn run_hand(mut args: Args) -> Result<(), String> {
+    let mut near = node_at("--node", &args.value("--node")?.unwrap_or_else(|| USUAL_NODE.to_string()))?;
+    let place = args.value("--as")?;
+    let named = args.plain()?;
+    if named.is_empty() {
+        return Err("which file?".into());
+    }
+    let only = named.len() == 1;
+    let files = named.into_iter().map(PathBuf::from).map(|file| {
+        let name = path_in_version(&file, place.as_deref(), only)?;
+        Ok((file, name))
+    });
+    let files = files.collect::<Result<Vec<_>, String>>()?;
+    // Each file could fit and still drive out the one before it, whose
+    // address was printed already.
+    let together: u64 = files.iter().filter_map(|(file, _)| std::fs::metadata(file).ok()).map(|meta| meta.len()).sum();
+    if files.len() > 1 && together > near.takes {
+        return Err(format!(
+            "nothing is handed over: the files have {together} bytes together, and this node takes at most {} at a \
+             time (half of what it may keep: --cache-mb on `chorusdb node`)",
+            near.takes
+        ));
+    }
+    for (file, name) in files {
+        let address = near.file(&file, &name).map_err(|e| format!("{} is not handed over: {e}", file.display()))?;
+        println!("{address}");
+    }
+    Ok(())
+}
+
 fn run_publish(mut args: Args) -> Result<(), String> {
-    let target = args.target()?;
+    let mut target = args.target()?;
+    target.near = args.near(target.key)?;
     let dry_run = args.flag("--dry-run");
     let folder = args.folder()?.ok_or("which folder?")?;
     files_go_to_the_swarm(target.join, "publish")?;
@@ -601,7 +703,10 @@ fn path_in_version(file: &std::path::Path, place: Option<&str>, only: bool) -> R
 }
 
 fn run_change(verb: Verb, mut args: Args) -> Result<(), String> {
-    let target = args.target()?;
+    let mut target = args.target()?;
+    if verb != Verb::Remove {
+        target.near = args.near(target.key)?;
+    }
     let dry_run = args.flag("--dry-run");
     let place = args.value("--as")?;
     let named = args.plain()?;
@@ -644,7 +749,7 @@ fn run_ls(mut args: Args) -> Result<(), String> {
         return Err(format!("unexpected argument {extra:?}"));
     }
     // No change at all: the outcome holds the current version's files.
-    let target = Target { join, key, writer: None };
+    let target = Target { join, key, writer: None, near: None };
     let outcome = publisher::change(&[], target, BLOCK_SIZE, true).map_err(|e| format!("cannot list: {e}"))?;
     let files = outcome.catalog.files();
     let bytes: u64 = files.iter().map(|file| file.len).sum();
@@ -794,6 +899,7 @@ fn main() -> ExitCode {
         Some("rm") => run_change(Verb::Remove, rest),
         Some("ls") => run_ls(rest),
         Some("index") => run_index(rest),
+        Some("hand") => run_hand(rest),
         Some("keygen") => run_keygen(rest),
         Some("allow") => run_allow(rest),
         Some("deny") => run_deny(rest),

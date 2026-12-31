@@ -13,6 +13,7 @@ you trust.
 | Can a stranger change the data? | **No**, unless the operator starts `chorusdb serve --open`. Every change must be signed by a writer the operator allowed. |
 | Can a stranger read the data? | **Yes**, if they can reach a node or the serving program. Reading has no logins. |
 | Does a private bucket stay private behind a swarm? | **No.** Whoever can reach a node can read what that node fetched, with or without a key to the bucket. The keys themselves stay on each machine (section 3). |
+| Can anyone put files into my node? | **Only programs on the same machine.** What they hand over is in no version, and readers find it only by its hash (section 3). |
 | Is anything encrypted on the network? | **Almost nothing.** Only a node's reads from an `https://` address the files were left at (section 3). Between ChorusDB's own programs, and between a node and DuckDB, nothing is. |
 | Can a misbehaving node waste other nodes' time? | **Yes.** It cannot make them wrong, only slower. |
 
@@ -105,6 +106,27 @@ So a signature is good for one request in one swarm:
   node's peer port or the origin can fetch any block of any version. A
   node's HTTP address listens on `127.0.0.1` unless told otherwise. The
   peer ports and the serving program listen on all addresses.
+- **Files handed over** (`chorusdb hand`). A node takes files from
+  programs on its own machine, without a key: any user of that machine can
+  do it. It refuses requests from other addresses, also when `--http` lets
+  others read. A web page open in a browser on that machine cannot do it
+  either: the browser asks the node first, and the node does not agree; and
+  it refuses what was sent to a host name other than `localhost`, because a
+  page can have its own name lead there. A program that passes requests on from
+  elsewhere (a reverse proxy, a tunnel) counts as being on the machine: do
+  not let one pass on `PUT`.
+  - *What it can do:* fill the node's cache, where older blocks then go.
+    Very many tiny files also take some memory, in the node and in the
+    serving program: that is not limited. It changes no version, writes nothing to the origin and
+    cannot replace what a name stands for: a node works out every name
+    from the bytes it received.
+  - *What a reader can rely on:* the address of a file contains the hash
+    of its list of blocks. The reader gets exactly the file that was
+    handed over, or an error. It is not signed. Whether to trust what is
+    in it depends on who gave you the address.
+  - *Who can read it:* whoever can reach a node and knows the address. No
+    list shows it, but the hash crosses the network unencrypted, so an
+    address is not a password.
 - **No encryption in transit.** Blocks and messages cross the network in
   the clear. Wrong bytes are caught by the checks above. Eavesdropping
   is not prevented.

@@ -25,9 +25,13 @@
 //! nodes can reach: the swarm then keeps only the lists that describe
 //! them, and nodes read the blocks from that address ([`source`], [`web`]),
 //! signing in if it is a private bucket ([`sign_in`]).
+//!
+//! A program that has just made a file can hand it to the node on its own
+//! machine, and other nodes read it there: [`hand`].
 #![forbid(unsafe_code)]
 
 pub mod disk;
+pub mod hand;
 pub mod http;
 pub mod listing;
 pub mod local;

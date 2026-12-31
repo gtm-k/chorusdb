@@ -17,6 +17,7 @@ It uses only the standard library; `duckdb` and `polars` are imported
 when you first ask for them.
 """
 import atexit
+import http.client
 import os
 import re
 import shutil
@@ -118,6 +119,50 @@ class Swarm:
         started: a node cannot look up an older one.
         """
         return Swarm(self.http, None, self.version() if version is None else int(version))
+
+    # -- passing a file on --------------------------------------------------
+
+    def hand(self, file, name=None):
+        """Give a file on this machine to its node, for other nodes to read there, without publishing it.
+
+        Returns an address, `/file/<hash>/<name>`. Send it to whoever is to read the file, on any machine
+        with a node of this swarm; there, `handed(address)` is what DuckDB or Polars reads. The address
+        names exactly this file as it is now. It is there while a node keeps it: to keep it for good,
+        publish it (`chorusdb add`).
+        """
+        path = os.path.expanduser(str(file))
+        name = name or os.path.basename(path)
+        connection = http.client.HTTPConnection(self.http, timeout=120)
+        try:
+            with open(path, "rb") as body:
+                size = os.fstat(body.fileno()).st_size
+                # Asked first: a node that says no to a large file does not wait until all of it was sent.
+                connection.request("GET", "/hand")
+                answer = connection.getresponse()
+                said = answer.read().decode().strip()
+                if answer.status != 200:
+                    raise ChorusError(f"the node at {self.http} did not take {path}: {said}")
+                most = int(dict(line.split(": ", 1) for line in said.splitlines())["takes"])
+                if size > most:
+                    raise ChorusError(f"the node at {self.http} did not take {path}: it has {size} bytes, and the "
+                                      f"node takes at most {most} at a time (half of its cache_mb)")
+                connection.request("PUT", "/hand/" + urllib.parse.quote(name), body, {"Content-Length": str(size)})
+                answer = connection.getresponse()
+                said = answer.read().decode().strip()
+        except (http.client.HTTPException, ConnectionError, TimeoutError) as why:
+            raise ChorusError(f"the node at {self.http} did not take {path}: {why}") from why
+        finally:
+            connection.close()
+        if answer.status != 201:
+            raise ChorusError(f"the node at {self.http} did not take {path}: {said}")
+        return said
+
+    def handed(self, address):
+        """The http address, on this machine's node, of a file somebody handed over (`hand` gave `address`)."""
+        # Nothing but what a node puts into an address: it comes from somebody else, and often goes into a query.
+        if not re.fullmatch(r"/file/[0-9a-f]{64}(/[A-Za-z0-9._~/%-]*)?", address):
+            raise ChorusError(f"{address!r} is not the address of a file handed over (/file/<hash>/<name>)")
+        return f"http://{self.http}{address}"
 
     # -- asking -----------------------------------------------------------
 

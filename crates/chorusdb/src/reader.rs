@@ -111,6 +111,14 @@ impl Reader {
     }
 
     fn ask<T: Send + 'static>(&self, make: impl FnOnce(Reply<T>) -> Local) -> Result<T, ReadError> {
+        self.ask_within(self.timeout, make)
+    }
+
+    fn ask_within<T: Send + 'static>(
+        &self,
+        within: Duration,
+        make: impl FnOnce(Reply<T>) -> Local,
+    ) -> Result<T, ReadError> {
         let (tx, rx) = mpsc::channel();
         let reply: Reply<T> = Box::new(move |answer| {
             let _ = tx.send(answer);
@@ -118,7 +126,7 @@ impl Reader {
         if !self.door.send(Box::new(make(reply))) {
             return Err(ReadError::NodeGone);
         }
-        rx.recv_timeout(self.timeout).map_err(|_| ReadError::NodeGone)
+        rx.recv_timeout(within).map_err(|_| ReadError::NodeGone)
     }
 
     /// The newest version the node knows. With `fresh` the node asks the
@@ -144,6 +152,23 @@ impl Reader {
             return Err(ReadError::Damaged("the node handed over the wrong number of blobs".into()));
         }
         Ok(got)
+    }
+
+    /// Have the node keep `blob` and offer it to other nodes. (The type
+    /// carries the check: its name is the hash of its bytes.)
+    pub fn keep(&self, blob: VerifiedBlob) -> Result<(), ReadError> {
+        self.ask(|reply| Local::Keep { blob, reply })
+    }
+
+    /// Wait, at most for `within`, until the coordinator has taken in all
+    /// the node has told it up to now, so that whoever asks it from then on
+    /// is told of every blob kept before this call. Returns whether it has.
+    ///
+    /// The coordinator reads what a node sends in the order it was sent, so
+    /// its answer to a question asked now shows that it has read the rest.
+    pub fn told_everyone(&self, within: Duration) -> bool {
+        let answer: Result<Option<Head>, _> = self.ask_within(within, |reply| Local::Head { fresh: true, reply });
+        matches!(answer, Ok(Some(_)))
     }
 
     /// The catalog named `name`.

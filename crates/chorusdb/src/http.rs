@@ -22,6 +22,27 @@
 //!   the list of files there. With `?list-type=2` the list is worded as an
 //!   S3 bucket would word it, so tools given `s3://latest/*.parquet` or
 //!   `s3://v/<version>/*.parquet` can find the files. See [`crate::listing`].
+//! * `/file/<hash>/<name>` is the file whose list of blocks has that hash,
+//!   whether or not it is in any version. The hash is the file's tag
+//!   (below) and settles which bytes these are; `<name>` is for the reader's
+//!   use only (DuckDB goes by the ending).
+//!
+//! ## Taking files in
+//!
+//! Programs on this machine, and no others, can hand files to the node
+//! ([`crate::hand`]):
+//!
+//! * `PUT /hand/<name>` with a file as its body: the node cuts it into
+//!   blocks, keeps them, makes sure that the coordinator knows, and answers
+//!   with the `/file/…` address at which every node of the swarm now has it.
+//! * `PUT /block/<hash>` with one block as its body: the node keeps it, if
+//!   the bytes have that hash.
+//! * `GET /hand` says which swarm the node is in and how much it takes.
+//!
+//! Such a request must come from this machine and must have
+//! been sent to `localhost` or to a numeric address. The second rule is
+//! about web pages: a page from elsewhere that is open in a browser here can
+//! have its own host name lead to this machine, and is then told no.
 //!
 //! ## Tags
 //!
@@ -36,20 +57,26 @@
 //! ## Limits
 //!
 //! One range per request (several ranges in one request get the whole
-//! file, which HTTP allows). No request bodies. No TLS: the door is meant
-//! to listen on this machine only.
+//! file, which HTTP allows). No request bodies but those above, and their
+//! length must be said at the start. No TLS: the door is meant to listen on
+//! this machine only.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use chorusdb_core::Hash;
+use chorusdb_core::files::valid_path;
+use chorusdb_core::{Hash, PublicKey, VerifiedBlob};
+use chorusdb_net::protocol::MAX_BLOB;
 
 use crate::listing::{self, S3Ask};
+use crate::publish::{cut_stream, BLOCK_SIZE};
 use crate::reader::{File, ReadError, Reader};
+use crate::web::escaped;
+use crate::{hex32, parse_hex32};
 
 /// A connection with no request for this long is closed.
 const IDLE: Duration = Duration::from_secs(60);
@@ -57,6 +84,14 @@ const IDLE: Duration = Duration::from_secs(60);
 const MAX_LINE: u64 = 8 * 1024;
 /// Most header lines accepted.
 const MAX_HEADERS: usize = 100;
+/// How long the coordinator may take to hear of a file handed over.
+const TOLD_WITHIN: Duration = Duration::from_secs(5);
+/// Of a body that is not wanted, this much is read before the answer: a
+/// sender that is cut off while it sends does not get to see the answer.
+const UNWANTED: u64 = 8 << 20;
+/// What a reader is told who asks for a file by its hash when nobody has it.
+const NOBODY_HAS_IT: &str = "no node that can be reached has this file. A file that was handed over and not published \
+                             is there only while a node keeps it";
 /// What a reader is told who asks for a version this node cannot name
 /// (see [`Reader::catalog_of`]).
 const UNKNOWN_VERSION: &str =
@@ -71,6 +106,21 @@ pub struct HttpStats {
     pub body_bytes: AtomicU64,
     /// Requests answered with a 4xx or 5xx status.
     pub refused: AtomicU64,
+    /// Files handed over by programs on this machine.
+    pub files_taken: AtomicU64,
+    /// Bytes handed over by programs on this machine, in files or blocks.
+    pub bytes_taken: AtomicU64,
+}
+
+/// What a node takes in from programs on its own machine.
+#[derive(Clone, Copy, Debug)]
+pub struct Taking {
+    /// The key of the swarm the node is in, for a program that means one
+    /// swarm to know that this is it.
+    pub swarm: PublicKey,
+    /// The largest file, in bytes. Less than the node may keep: a file
+    /// handed over makes older blocks go.
+    pub most: u64,
 }
 
 /// What a door needs to answer requests.
@@ -81,6 +131,9 @@ pub struct Context {
     pub stats: HttpStats,
     /// Text for the status page.
     pub status: Box<dyn Fn() -> String + Send + Sync>,
+    /// What the node takes in. `None`: nothing (other nodes could not read
+    /// it from there).
+    pub taking: Option<Taking>,
 }
 
 /// A running door.
@@ -135,6 +188,11 @@ struct Request {
     if_match: Option<String>,
     if_none_match: Option<String>,
     has_body: bool,
+    /// The body's length, if it was said.
+    length: Option<u64>,
+    /// The sender waits for a word before it sends the body.
+    waits: bool,
+    host: Option<String>,
 }
 
 fn bad(what: &str) -> io::Error {
@@ -176,10 +234,18 @@ fn read_request(input: &mut impl BufRead) -> io::Result<Option<Request>> {
         if_match: None,
         if_none_match: None,
         has_body: false,
+        length: None,
+        waits: false,
+        host: None,
     };
+    let mut in_parts = false;
     for _ in 0..MAX_HEADERS {
         let line = read_line(input)?.ok_or_else(|| bad("headers cut short"))?;
         if line.is_empty() {
+            if in_parts {
+                // A body in parts has no length to go by, whatever else is said.
+                req.length = None;
+            }
             return Ok(Some(req));
         }
         let (name, value) = line.split_once(':').ok_or_else(|| bad("bad header"))?;
@@ -196,8 +262,21 @@ fn read_request(input: &mut impl BufRead) -> io::Result<Option<Request>> {
                     req.keep_alive = true;
                 }
             }
-            "content-length" => req.has_body |= value != "0",
-            "transfer-encoding" => req.has_body = true,
+            "content-length" => {
+                let length = value.bytes().all(|b| b.is_ascii_digit()).then(|| value.parse().ok()).flatten();
+                let length: u64 = length.ok_or_else(|| bad("bad Content-Length"))?;
+                if req.length.is_some_and(|other| other != length) {
+                    return Err(bad("two different lengths"));
+                }
+                req.length = Some(length);
+                req.has_body |= length > 0;
+            }
+            "transfer-encoding" => {
+                in_parts = true;
+                req.has_body = true;
+            }
+            "expect" => req.waits = value.eq_ignore_ascii_case("100-continue"),
+            "host" => req.host = Some(value.to_string()),
             _ => {}
         }
     }
@@ -343,8 +422,9 @@ fn status_of(e: &ReadError) -> &'static str {
     }
 }
 
-/// Which file a request is for, or the answer to give instead.
-fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(&'a str, File), (&'static str, String)> {
+/// Which file a request is for and its path in the version asked for (none
+/// if it was asked for by its hash), or the answer to give instead.
+fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(Option<&'a str>, File), (&'static str, String)> {
     let fail = |e: ReadError| (status_of(&e), format!("{e}\n"));
     let not_found = |what: &str| ("404 Not Found", format!("{what}\n"));
     let asked = req.if_match.as_deref().map(tags_in);
@@ -360,7 +440,22 @@ fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(&'a str, 
             let catalog = ctx.reader.catalog(head.manifest).map_err(fail)?;
             ctx.reader.file_at(&catalog, rest).map_err(fail)?.ok_or_else(|| not_found("no such file"))?
         };
-        return Ok((rest, file));
+        return Ok((Some(rest), file));
+    }
+    if let Some(rest) = path.strip_prefix("/file/") {
+        let hash = rest.split_once('/').map_or(rest, |(hash, _)| hash);
+        let tag = parse_hex32(hash).map(Hash).ok_or_else(|| not_found("that is not a file's hash"))?;
+        let file = ctx.reader.file(tag).map_err(|e| match e {
+            ReadError::Unavailable(_) => not_found(NOBODY_HAS_IT),
+            ReadError::Damaged(_) => not_found("that hash is not a file's"),
+            e => fail(e),
+        })?;
+        return match asked {
+            Some(Ok(tags)) if !tags.contains(&tag) => {
+                Err(("412 Precondition Failed", "the file with this hash has another tag\n".to_string()))
+            }
+            _ => Ok((None, file)),
+        };
     }
     if let Some(rest) = path.strip_prefix("/v/") {
         let (version, rest) = rest.split_once('/').ok_or_else(|| not_found("no such file"))?;
@@ -373,9 +468,9 @@ fn resolve<'a>(path: &'a str, req: &Request, ctx: &Context) -> Result<(&'a str, 
                 return Err(("412 Precondition Failed", "the file at this version has another tag\n".to_string()));
             }
         }
-        return Ok((rest, file));
+        return Ok((Some(rest), file));
     }
-    Err(not_found("try /latest/<path> or /v/<version>/<path>"))
+    Err(not_found("try /latest/<path>, /v/<version>/<path> or /file/<hash>/<name>"))
 }
 
 /// A list of files, worded: its kind and its text.
@@ -448,10 +543,11 @@ fn respond(req: &Request, out: &mut dyn Write, ctx: &Context) -> io::Result<bool
         reply.text(status, extra, body).map(|_| keep)
     };
     if req.has_body {
-        return refused(&mut reply, "400 Bad Request", "", "requests with a body are not accepted\n");
+        return refused(&mut reply, "400 Bad Request", "", "only PUT may have a body\n");
     }
     if req.method != "GET" && !head_only {
-        return refused(&mut reply, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", "only GET and HEAD\n");
+        let allow = "Allow: GET, HEAD, PUT\r\n";
+        return refused(&mut reply, "405 Method Not Allowed", allow, "only GET, HEAD and PUT\n");
     }
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
     let Some(path) = percent_decode(path) else {
@@ -466,6 +562,14 @@ fn respond(req: &Request, out: &mut dyn Write, ctx: &Context) -> io::Result<bool
             Ok(head) => reply.text("200 OK", "Cache-Control: no-store\r\n", &format!("{}\n", head.version))?,
             Err(e) => return refused(&mut reply, status_of(&e), "", &format!("{e}\n")),
         }
+        return Ok(keep);
+    }
+    if path == "/hand" {
+        let Some(taking) = &ctx.taking else {
+            return refused(&mut reply, "404 Not Found", "", TAKES_NOTHING);
+        };
+        let said = format!("swarm: {}\ntakes: {}\n", hex32(&taking.swarm.0), taking.most);
+        reply.text("200 OK", "Cache-Control: no-store\r\n", &said)?;
         return Ok(keep);
     }
     match list(&path, query, ctx) {
@@ -499,8 +603,13 @@ fn respond(req: &Request, out: &mut dyn Write, ctx: &Context) -> io::Result<bool
     };
     let count = if len == 0 { 0 } else { last - first + 1 };
     let body = if count > 0 && !head_only {
-        match ctx.reader.prepare(&file, Some(path), first, last) {
+        match ctx.reader.prepare(&file, path, first, last) {
             Ok(write_body) => Some(write_body),
+            // Asked for by its hash: it is in no version, as far as this node
+            // knows, and what the origin has is not the point.
+            Err(ReadError::Unavailable(_)) if path.is_none() => {
+                return refused(&mut reply, "404 Not Found", "", &format!("{NOBODY_HAS_IT}\n"))
+            }
             Err(e) => return refused(&mut reply, status_of(&e), "", &format!("{e}\n")),
         }
     } else {
@@ -525,13 +634,173 @@ fn respond(req: &Request, out: &mut dyn Write, ctx: &Context) -> io::Result<bool
     Ok(keep)
 }
 
+/// What a program is told that wants to hand something to a node that does
+/// not share.
+const TAKES_NOTHING: &str =
+    "this node takes no files: it was started with --no-sharing, so no other node could read them from it\n";
+
+/// What a `PUT` brings.
+enum Brought {
+    /// A file, and what to call it.
+    File(String),
+    /// The block with this hash.
+    Block(Hash),
+}
+
+/// Does a connection from the address `from`, which reached this program at
+/// the address `at`, come from this machine? It does if it comes over the
+/// loopback, or from the very address it was made to: programs here that
+/// call the machine by its outward address are seen under that address, and
+/// answers to another machine that claims to have it would never get there.
+fn same_machine(from: IpAddr, at: IpAddr) -> bool {
+    let (from, at) = (from.to_canonical(), at.to_canonical());
+    from.is_loopback() || from == at
+}
+
+/// Was the request sent to this machine by a number or as `localhost`? (Any
+/// other name may have been made to lead here by whoever owns the name.)
+fn sent_to_this_machine(host: Option<&str>) -> bool {
+    let Some(host) = host else { return true }; // HTTP/1.0; a browser always says
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or("", |(name, _)| name),
+        None => host.split_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok()
+}
+
+/// What a `PUT` brings and its length, or the answer to give instead.
+fn brought(req: &Request, from_here: bool, ctx: &Context) -> Result<(Brought, u64), (&'static str, String)> {
+    let no = |status, why: &str| Err((status, format!("{why}\n")));
+    if !from_here || !sent_to_this_machine(req.host.as_deref()) {
+        return no("403 Forbidden", "a node takes files only from programs on its own machine");
+    }
+    let Some(taking) = &ctx.taking else { return Err(("409 Conflict", TAKES_NOTHING.to_string())) };
+    let path = req.target.split_once('?').map_or(&*req.target, |(path, _)| path);
+    let path = percent_decode(path).unwrap_or_default();
+    let (what, most) = if let Some(name) = path.strip_prefix("/hand/") {
+        if !valid_path(name) {
+            return no("400 Bad Request", "that cannot be the name of a file");
+        }
+        (Brought::File(name.to_string()), taking.most)
+    } else if let Some(hash) = path.strip_prefix("/block/").and_then(parse_hex32) {
+        (Brought::Block(Hash(hash)), taking.most.min(MAX_BLOB as u64))
+    } else {
+        return no("404 Not Found", "files are taken at /hand/<name>, blocks at /block/<hash>");
+    };
+    match req.length {
+        None => no("411 Length Required", "say how long it is (Content-Length)"),
+        Some(length) if length > most => {
+            let why = format!(
+                "{length} bytes are more than this node takes at a time: {most} (at most half of what it may keep, \
+                 --cache-mb)"
+            );
+            no("413 Content Too Large", &why)
+        }
+        Some(length) => Ok((what, length)),
+    }
+}
+
+/// Take in the `length` bytes that follow in `input`. `Ok` is where the file
+/// is to be had now (nothing, for a block).
+///
+/// Every byte kept was hashed here: a file is cut into blocks named by the
+/// hash of their bytes, and a block that has another name than it came under
+/// is not kept.
+fn keep(what: Brought, length: u64, input: &mut dyn Read, ctx: &Context) -> Result<String, (&'static str, String)> {
+    let fail = |e: ReadError| (status_of(&e), format!("{e}\n"));
+    let cut_short = || ("400 Bad Request", "the body ended early\n".to_string());
+    let mut body = input.take(length);
+    let name = match what {
+        Brought::Block(hash) => {
+            let mut bytes = Vec::new();
+            body.read_to_end(&mut bytes).map_err(|_| cut_short())?;
+            if bytes.len() as u64 != length {
+                return Err(cut_short());
+            }
+            let blob = VerifiedBlob::verify(hash, bytes.into())
+                .map_err(|_| ("400 Bad Request", "these bytes do not have that hash\n".to_string()))?;
+            ctx.reader.keep(blob).map_err(fail)?;
+            ctx.stats.bytes_taken.fetch_add(length, Ordering::Relaxed);
+            return Ok(String::new());
+        }
+        Brought::File(name) => name,
+    };
+    let mut refused = None;
+    let list = cut_stream(&mut body, BLOCK_SIZE, &mut |block, _| {
+        ctx.reader.keep(block.clone()).map_err(|e| {
+            refused = Some(e);
+            io::Error::other("not kept")
+        })
+    });
+    let list = match (list, refused) {
+        (_, Some(e)) => return Err(fail(e)),
+        (Ok(list), None) if list.len() == length => list,
+        _ => return Err(cut_short()),
+    };
+    let list = VerifiedBlob::seal(list.encode().into());
+    let address = format!("/file/{}/{}", hex32(list.name().as_bytes()), escaped(&name, b"-._~/"));
+    ctx.reader.keep(list).map_err(fail)?;
+    if !ctx.reader.told_everyone(TOLD_WITHIN) {
+        let why = "the coordinator does not answer, so other nodes cannot learn that this node has the file. It is \
+                   kept here; hand it over again when the coordinator is back";
+        return Err(("504 Gateway Timeout", format!("{why}\n")));
+    }
+    ctx.stats.files_taken.fetch_add(1, Ordering::Relaxed);
+    ctx.stats.bytes_taken.fetch_add(length, Ordering::Relaxed);
+    Ok(address)
+}
+
+/// Answer a `PUT`. Returns whether the connection may be used again.
+fn take(
+    req: &Request,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    from_here: bool,
+    ctx: &Context,
+) -> io::Result<bool> {
+    ctx.stats.requests.fetch_add(1, Ordering::Relaxed);
+    let kept = match brought(req, from_here, ctx) {
+        Ok((what, length)) => {
+            if req.waits {
+                write!(out, "HTTP/1.1 100 Continue\r\n\r\n")?;
+                out.flush()?;
+            }
+            keep(what, length, input, ctx)
+        }
+        Err(answer) => {
+            // A sender that waits has sent nothing, and sends nothing after a no.
+            let coming = if req.waits { 0 } else { req.length.unwrap_or(0) };
+            if coming <= UNWANTED {
+                io::copy(&mut input.take(coming), &mut io::sink())?;
+            }
+            Err(answer)
+        }
+    };
+    // After a refusal it is not certain where the next request starts.
+    let keep_alive = req.keep_alive && kept.is_ok();
+    let mut reply = Reply { out, head_only: false, keep_alive };
+    match kept {
+        Ok(address) if address.is_empty() => reply.text("201 Created", "", "")?,
+        Ok(address) => reply.text("201 Created", &format!("Location: {address}\r\n"), &format!("{address}\n"))?,
+        Err((status, why)) => {
+            ctx.stats.refused.fetch_add(1, Ordering::Relaxed);
+            reply.text(status, "", &why)?;
+        }
+    }
+    Ok(keep_alive)
+}
+
 fn connection(stream: TcpStream, ctx: &Context) -> io::Result<()> {
+    let from_here = same_machine(stream.peer_addr()?.ip(), stream.local_addr()?.ip());
     stream.set_read_timeout(Some(IDLE))?;
     stream.set_nodelay(true)?;
     let mut input = BufReader::new(stream.try_clone()?);
     let mut out = BufWriter::with_capacity(64 * 1024, stream);
     while let Some(req) = read_request(&mut input)? {
-        let keep = respond(&req, &mut out, ctx)?;
+        let keep = match req.method.as_str() {
+            "PUT" => take(&req, &mut input, &mut out, from_here, ctx)?,
+            _ => respond(&req, &mut out, ctx)?,
+        };
         out.flush()?;
         if !keep {
             break;
@@ -585,6 +854,56 @@ mod tests {
         assert_eq!(percent_decode("/bad%2"), None);
         assert_eq!(percent_decode("/bad%zz"), None);
         assert_eq!(percent_decode("/%ff"), None);
+    }
+
+    #[test]
+    fn a_sender_is_here_if_it_uses_the_loopback_or_the_address_it_calls() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for (from, at) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.0.0.9", "10.0.0.5"),
+            ("::1", "::1"),
+            ("::ffff:127.0.0.1", "::ffff:127.0.0.1"),
+            ("10.0.0.5", "10.0.0.5"),
+            ("::ffff:10.0.0.5", "10.0.0.5"),
+            ("fd00::5", "fd00::5"),
+        ] {
+            assert!(same_machine(ip(from), ip(at)), "{from} {at}");
+        }
+        for (from, at) in [
+            ("10.0.0.6", "10.0.0.5"),
+            ("10.0.0.5", "127.0.0.1"),
+            ("::ffff:10.0.0.6", "::ffff:10.0.0.5"),
+            ("fd00::6", "fd00::5"),
+            ("0.0.0.0", "127.0.0.1"),
+        ] {
+            assert!(!same_machine(ip(from), ip(at)), "{from} {at}");
+        }
+    }
+
+    #[test]
+    fn only_a_number_or_localhost_is_this_machine() {
+        for host in ["127.0.0.1:7979", "127.0.0.1", "localhost", "LocalHost:80", "[::1]:7979", "[::1]", "10.0.0.5:1"] {
+            assert!(sent_to_this_machine(Some(host)), "{host}");
+        }
+        for host in ["a.example", "a.example:7979", "127.0.0.1.a.example:7979", "localhost.a.example", "", ":7979"] {
+            assert!(!sent_to_this_machine(Some(host)), "{host}");
+        }
+    }
+
+    #[test]
+    fn the_length_of_a_body_is_taken_only_if_it_is_certain() {
+        let read = |headers: &str| read_request(&mut format!("PUT /hand/a HTTP/1.1\r\n{headers}\r\n").as_bytes());
+        let length = |headers: &str| read(headers).unwrap().unwrap().length;
+        assert_eq!(length("Content-Length: 12\r\n"), Some(12));
+        assert_eq!(length("Content-Length: 12\r\nContent-Length: 12\r\n"), Some(12));
+        assert_eq!(length(""), None);
+        assert_eq!(length("Content-Length: 12\r\nTransfer-Encoding: chunked\r\n"), None);
+        assert_eq!(length("Transfer-Encoding: chunked\r\nContent-Length: 12\r\n"), None);
+        for bad in ["Content-Length: 12\r\nContent-Length: 13\r\n", "Content-Length: +1\r\n", "Content-Length: x\r\n"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        assert!(read("Expect: 100-continue\r\n").unwrap().unwrap().waits);
     }
 
     #[test]
