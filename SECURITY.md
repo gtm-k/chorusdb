@@ -16,6 +16,7 @@ you trust.
 | Can anyone put files into my node? | **Only programs on the same machine.** What they hand over is in no version, and readers find it only by its hash (section 3). |
 | Is anything encrypted on the network? | **Almost nothing.** Only a node's reads from an `https://` address the files were left at (section 3). Between ChorusDB's own programs, and between a node and DuckDB, nothing is. |
 | Can a misbehaving node waste other nodes' time? | **Yes.** It cannot make them wrong, only slower. |
+| Can I be given old data without noticing? | **Only if you allow it.** A node started with `--keep-reading` goes on with the newest version it knows while the main system cannot be reached, and marks those answers (section 1). |
 
 Put together: ChorusDB protects what the data **is** and who may
 **change** it. It does not protect who may **read** it. Keep it on a
@@ -39,6 +40,15 @@ swarm key ─▶ signature on the current version ─▶ name of the list of fil
 - One version covers every file. A query that reads through
   `/v/<number>/…` sees exactly that version, however many changes are
   published while it runs.
+- An answer from `/latest/` is from the newest version there was when the
+  question was asked. Only the serving program can vouch for that. While it
+  cannot be reached, a node answers `/latest/` with an error.
+- **The exception is `--keep-reading`.** Such a node then answers with the
+  newest version it knows, and adds the header `Chorusdb-Unconfirmed`. The
+  data is still signed and checked, and the node never goes back to an
+  older version than it has answered with. But whoever can keep a node from
+  reaching the serving program can keep it from learning that there is a
+  newer version. DuckDB and Polars do not show the header.
 
 The checking code is the crate `chorusdb-core`. It does no input or
 output and depends only on `blake3` and `ed25519-dalek`.
@@ -134,6 +144,22 @@ So a signature is good for one request in one swarm:
   it holds blocks it does not hold, or stop answering. Other nodes then
   lose time: they ask it, get nothing or a block that fails its check,
   and ask elsewhere. They never use wrong data.
+- **A node says itself where it is, and is believed.** One that has moved
+  tells the serving program and, while that cannot be reached, the other
+  nodes. Nothing proves that it is that node. So whoever can reach the
+  serving program, or a node, can give it a wrong address for another
+  node. Messages for that node can then get lost until it says again where
+  it is, which it does when it gets no answers. This cannot make anyone
+  accept wrong bytes or an unsigned version.
+- **The serving program hands out the list of nodes**, with their
+  addresses, to anyone who asks, so that nodes can find each other
+  without it later. A node keeps that list in its cache folder.
+- **The cache folder is not trusted.** What a node wrote down there about
+  the version (`heads`, `swarm`) counts only with the swarm's signature,
+  and every block is checked again when it is read. Someone who can write
+  to that folder can put back an older state of it. A node that then starts
+  while the serving program is out goes by that older version until it
+  hears of a newer one.
 - **Asking what the origin holds is open.** The message a writer uses to
   learn which blocks are missing (`Check`) needs no signature, so anyone
   who knows a block's name can learn whether the origin has it.

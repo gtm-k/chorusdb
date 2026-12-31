@@ -32,8 +32,47 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
   They look for it at `127.0.0.1:7979`; `--node` names another address and
   `--no-node` turns this off.
 
+- **Reading goes on when the main system cannot be reached.** If the
+  machine that runs `chorusdb serve` is off or out of reach, nodes read
+  from their own cache and from each other. They keep the newest signed
+  version with its list of files, and each other's addresses, ready for
+  that. With `--cache` they can also be stopped and started again
+  meanwhile. When it is back, they notice within seconds.
+- **`--keep-reading`** for `chorusdb node` (`keep_reading=True` from
+  Python). Without the main system nobody can say whether there is a newer
+  version. A node started with this switch then answers `/latest/` with
+  the newest version it knows, and marks the answer with the header
+  `Chorusdb-Unconfirmed`. Without it, see "Changed".
+
+### Changed
+
+- While the main system cannot be reached, `/latest/` answers after at
+  most three seconds with an error that names the version that can still
+  be read. It used to wait, for up to ten minutes.
+- A block that no node in reach has fails within seconds while the main
+  system is out, with the reason. That used to wait as well.
+- `chorusdb hand`, and reading what was handed over, no longer need the
+  main system.
+- A node with a cache folder listens for other nodes on the port it had
+  last time, if that is free and `--listen` does not name another.
+
 ### Fixed
 
+- A connection between programs that went dead without being closed (a
+  cable pulled, a machine out of range) could hold up a reader for many
+  minutes. It is now replaced after seconds.
+- A message that was lost right after another one was not reported to the
+  node, which could then wait for an answer that never came.
+- A node could forget that another one was waiting for a block from it. The
+  other then waited up to 15 seconds before it asked elsewhere.
+- After one lost message, the coordinator could take a node for gone and
+  forget what it holds, without the node noticing. Files that only that
+  node had could then not be found.
+- If the main system lost its list of nodes, or the last lines of it in a
+  power cut, it could not answer the nodes that were running until they
+  were started again.
+- A node that was refused many times in a row could take a source for far
+  slower than it is.
 - `publish`, `add` and `replace` on a swarm whose files stay at a web
   address name that address on one line. With `--source-mbit`, the message
   used to have a stray line in it.

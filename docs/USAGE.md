@@ -26,7 +26,8 @@ files, let DuckDB or Polars ask" (`DESIGN.md`, C7).
 | **Who may change it** | Only writers the operator has allowed. Each writer has a key of its own (`chorusdb keygen`) and signs everything it sends; the operator keeps the list (`chorusdb allow`, `deny`, `writers`). A stranger can change nothing and store nothing (section 3). | Private data: **reading is open** to anyone who can reach a node or the serving machine. Rights per file or per folder: an allowed writer may change any file. |
 | **Asking** | Any SQL DuckDB can run, and Polars data frames, against the address of your node. Joins across many tables work. A node lists its files, also the way an S3 bucket does, so patterns like `s3://latest/sales/*.parquet` work. | See section 4: nothing is missing for a person who runs DuckDB or Polars. What is missing is a way in for tools that cannot use them. |
 | **Changing** | `chorusdb publish <folder>`: the folder becomes the next version while nodes keep running. `chorusdb add`, `replace` and `rm`: change single files without having the others; `chorusdb ls` lists the current version; `--dry-run` shows what would change and be sent. Only blocks the origin lacks are sent. A node keeps answering for each version it has read. Writers at the same moment do not undo each other. | Changing a row with SQL. Writing from DuckDB or Polars straight into the swarm. Removing old versions. Reading an old version on a node that never read it. See section 5. |
-| **Passing on a new file** | `chorusdb hand <file>`: a file goes to the node on this machine, and nodes on other machines read it from there by its hash, with nothing published. `publish`, `add` and `replace` give new blocks to the node on the writer's machine as well (section 5). | Finding a file that was handed over while the coordinator is stopped. Keeping it for good (publish it for that). `index` gives nothing to the node beside it. |
+| **Passing on a new file** | `chorusdb hand <file>`: a file goes to the node on this machine, and nodes on other machines read it from there by its hash, with nothing published. `publish`, `add` and `replace` give new blocks to the node on the writer's machine as well (section 5). | Keeping it for good (publish it for that). `index` gives nothing to the node beside it. |
+| **Going on without the main system** | Nodes read on from their own cache and from each other while the machine that runs `chorusdb serve` cannot be reached, also after a restart, and pass on new files with `hand`. `--keep-reading` lets `/latest/` go on with the newest version a node knows (section 3). | Making new versions meanwhile. A node that has never joined before. Finding other nodes that this one was never told of. |
 | **Sharing** | Blocks, between nodes. A block that is on its way to one node is not fetched from the origin again by its neighbours. | Sharing computed answers, and asking another machine to compute. See section 6. |
 
 ---
@@ -118,6 +119,79 @@ What you should know before relying on it:
   cannot be reached by others; it can still fetch.
 - **The store keeps a second copy of your data** (as blocks) and never
   deletes an old version.
+
+### When the main system cannot be reached
+
+The *main system* is the machine that runs `chorusdb serve`. It may be
+switched off, or the node may be out of its reach: a robot in the field,
+a site whose line is down. Nodes then go on by themselves:
+
+| What a reader asks for | What happens |
+|---|---|
+| `/v/<number>/…`, a version this node has read | As before. Blocks this node does not hold come from other nodes. |
+| `/file/<hash>/…`, a file that was handed over | As before, from any node in reach that has it. `chorusdb hand` works too. |
+| `/latest/…`, `s3://latest/…`, on a node started as usual | After at most 3 seconds, `503` and a message that says since when the main system is out and which version can still be read at `/v/<number>/`. |
+| `/latest/…`, `s3://latest/…`, with `--keep-reading` | The newest version this node knows, marked with the header `Chorusdb-Unconfirmed: <number>`. So is a 404: there may be such a file by now. |
+| Something no node in reach has | After a few seconds at most, `503` with the reason. |
+
+```bash
+chorusdb node --join 10.0.0.5:7400 --key <key> --cache ~/.chorusdb-cache --keep-reading
+```
+
+From Python: `chorusdb.join(..., keep_reading=True)`.
+
+**Which one to choose.** `--keep-reading` is for readers to whom
+yesterday's data is better than none: a robot with its map. Leave it out
+where a number that is out of date does harm: a report should rather
+fail. DuckDB and Polars do not show the header, so a person who asks
+through them does not see that an answer is unconfirmed. The node's
+status page does (`main system: out of reach`).
+
+What you should know:
+
+- **A node gets ready while the main system is there.** It fetches the
+  list of files of each new version and keeps it, and it writes down who
+  the other nodes are and where. It does *not* fetch the files
+  themselves: a file nobody has read is on the main system only. Read
+  what you will need before you leave.
+- **Nodes agree on the newest version among themselves.** They greet each
+  other every two seconds and show the newest signed version they have
+  seen. None goes back to an older one, and none can make one up: it has
+  to carry the swarm's signature. A node moves up as soon as it has the
+  list of files of the newer version. If nobody in reach has a file of that
+  one, it can still be read in the older version, at `/v/<number>/`.
+- **How long things take.** If the main system refuses a connection, a
+  node notices at once; if it is only silent, after 3 seconds. The first
+  question after that can take up to 3 seconds longer, because nodes that
+  do not answer are waited for once. Measured: `BENCHMARKS.md` 3.9.
+- **A node can be started meanwhile** if it has a cache folder (`--cache`)
+  from an earlier run. It then starts from what it wrote down there. It
+  listens on the same port as last time, if that is free, so that the
+  others find it. Without a cache folder it says why it cannot start.
+- **Another address is no problem for one node.** It tells the others when
+  it greets them. If *all* nodes get new addresses while the main system
+  is out, they do not find each other until it is back. Give robots
+  fixed addresses.
+- **Two nodes that were never told of each other** do not find each other
+  either. A node learns of a new one within about 30 seconds after that
+  one has joined, mostly within a few.
+- **A long answer can break off.** The reader is sent the blocks of a file
+  as they come in. If a later block turns out to be in nobody's reach, the
+  connection ends early. DuckDB and Polars report that as an error.
+- **When the main system is back**, nodes notice within a few seconds.
+  They tell it what they hold and take over the newest version. There is
+  nothing to clean up. Over a very slow link (a round trip of a second)
+  it can take ten seconds, and joining for the first time twenty.
+- **If the main system comes back at another address**, start the nodes
+  again with the new `--join`. They keep their cache folders.
+- **If its folder was put back to an older state** (a backup), nodes
+  started after that go by what it says. Start those again that joined
+  after the backup was made: their numbers may be given out twice.
+- **New versions need the main system.** `publish`, `add`, `replace`, `rm`
+  and `index` end with an error meanwhile and change nothing.
+
+How it works: `DESIGN.md` C16 and 7.10. `examples/alone/chaos.py` kills,
+freezes and cuts off real nodes and checks every answer.
 
 ### Who may change the data
 
@@ -543,13 +617,14 @@ What you should know:
   and of each node that has read it, until the room is needed for
   something else. A node with a cache folder (`--cache`) still has it after
   a restart, one without does not. When nobody has it any more, a reader is
-  told so (404). To keep it, publish it with `chorusdb add`.
+  told so (404; 503 while the main system cannot be reached, because
+  somebody out of reach may have it). To keep it, publish it with `chorusdb add`.
 - **Anyone who can reach a node and knows the address can read it**, as
   with everything here. It is in no list of files.
-- **The origin gets nothing.** The coordinator is needed: it knows who has
-  which block. If it does not answer, `hand` says so. A node that is asked
-  for a file it does not have itself then waits for the main system to come
-  back, for up to ten minutes.
+- **The origin gets nothing.** The coordinator only notes who has which
+  block. If it cannot be reached, handing over still works, and nodes ask
+  each other who has the file (section 3, "When the main system cannot be
+  reached").
 - **Up to half of what the node may keep** in one command (`--cache-mb`,
   1024 unless said otherwise: 512 MiB).
 - **From this machine only.** A node takes files from programs that run

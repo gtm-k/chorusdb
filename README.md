@@ -260,6 +260,30 @@ and read from the origin it took 21 s
 origin as always, and to the node on the writer's machine too, so that
 neighbours can read the new version from there (12 s in the same test).
 
+### When the main system cannot be reached
+
+Nodes go on reading, from their own cache and from each other. Each one
+keeps what it needs for that ready: the newest signed version with its
+list of files, and the addresses of the other nodes. A robot that drives
+out of range, or a site whose line is down, still has every file that
+some node in reach holds, and `chorusdb hand` still passes on new ones.
+
+One thing a node cannot know by itself is whether there is a newer
+version. So without the main system `/latest/` answers with a clear no
+after at most three seconds, and names the version that can still be
+read at `/v/<number>/`. If you would rather go on with the newest
+version the node knows, start it with `--keep-reading`:
+
+```bash
+chorusdb node --join HOST:7400 --key KEY --cache ~/.chorusdb-cache --keep-reading
+```
+
+With `--cache`, a node can even be stopped and started again meanwhile.
+When the main system is back, nodes notice within seconds and there is
+nothing to clean up. New versions cannot be made while it is out. Real
+programs were killed, frozen and cut off from each other to test this:
+[examples/alone](examples/alone).
+
 ### From other formats
 
 If your data is CSV, JSON or in a database, `examples/load` turns it into
@@ -368,11 +392,15 @@ they read, which is what ChorusDB already passes between nodes.
 - **A small change can cost a whole file.** Deleting one row from a
   Parquet file re-sends nearly all of that file, because the file's bytes
   shift ([docs/DESIGN.md](docs/DESIGN.md), C11).
-- **One coordinator and one origin.** While the coordinator is stopped,
-  no question can start at `/latest`, no change can be published and
-  nodes cannot find new files at each other's.
-  While the origin is stopped, a block that no node has kept cannot be
-  read.
+- **One coordinator and one origin.** While they are stopped or out of
+  reach, no change can be published, a block that no node in reach has
+  kept cannot be read, and a node that has never joined cannot start.
+  Nodes read on from each other, but `/latest/` answers only where the
+  node was started with `--keep-reading`, and may then be behind.
+- **Nodes find each other through the main system.** While it is out, a
+  node knows the others it was told of before, at the addresses they had
+  then or have told it since. If all of them get a new address at the
+  same time, they do not find each other until it is back.
 - **Nothing is ever erased.** The serving machine keeps every version
   for good. The one exception: with files left at a web address, a file
   overwritten there takes its old version with it.
@@ -416,7 +444,7 @@ they read, which is what ChorusDB already passes between nodes.
 | `crates/chorusdb` | The `chorusdb` program and the HTTP and S3-style door |
 | `crates/engine`, `crates/experiments` | The first prototype's tiny query engine and the simulated experiments |
 | `python` | The Python helper |
-| `examples` | Checks with real DuckDB and Polars: loading, 22 questions with joins, patterns, a private bucket, passing a file to a neighbour, a group of agents |
+| `examples` | Checks with real DuckDB and Polars: loading, 22 questions with joins, patterns, a private bucket, passing a file to a neighbour, going on without the main system, a group of agents |
 | `benchmarks` | The standard workloads and how to run them again |
 | `results` | The raw result files behind every chart |
 
