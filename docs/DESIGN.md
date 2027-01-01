@@ -224,6 +224,8 @@ elsewhere use an established library.
 - **Seen in experiment A, not isolated:** when the cache is roomy (25% of the
   table) the median query needs no data at all and still takes about 72 ms,
   which is this round trip plus local computation.
+- **Built since (C16):** point (c). When the coordinator cannot be reached,
+  reads go on. The check stays as it is while it can be.
 - **Seen in experiment B:** the check is what makes the guarantee. Telling
   each other (3 others, once) reached about nine clients in ten in swarms of
   50 and more; the tenth found out at its next question, through this
@@ -427,7 +429,8 @@ elsewhere use an established library.
      first minute is slow for exactly this reason (Q9).
   3. *Both are single machines.* If the coordinator stops, no question can
      start (blocking head check) and no change is accepted. If the origin
-     stops, any chunk that no client happens to hold is gone.
+     stops, any chunk that no client happens to hold is gone. (C16 changes
+     the first for `chorusdb`: questions go on, changes do not.)
   4. *More clients do not shorten a question below what one client's own
      line and one round trip allow* (C5), and in the headline setting they
      lengthen it up to about 100 clients.
@@ -638,8 +641,93 @@ elsewhere use an established library.
 - **Status: built for `http://` and `https://`.** Measured over
   `http://` (`BENCHMARKS.md` 3.7). `https://` is tested against two
   servers on one machine, built on two TLS libraries, and not yet
-  against a cloud provider's bucket. Buckets that want a signed request
-  (private ones) are not supported.
+  against a cloud provider's bucket.
+- **Built since (2026-12-31, with the owner's word): private buckets.**
+  A node can sign its requests the way S3 asks (7.8). What this gives up
+  is not a reader's guarantee but the bucket owner's: C12 leaves reading
+  open, so whoever can reach a node can read what it fetched, with or
+  without a key to the bucket.
+
+### C15. A new file need not go through the origin to reach a neighbour
+
+- **Brief (decision 4, and "cache = seed"):** the origin holds every chunk
+  of a version, and a client serves what it has *fetched*. So a chunk
+  somebody has just made is at the origin first and nowhere else, and the
+  machine that made it is the one place nobody can read it from.
+- **Why it matters:** a group of agents, or of machines, that work side by
+  side pass on what they make. With the main system 50 Mbit/s away, a
+  neighbour waited 21 s for a 60 MB file that lay on the machine next to
+  it (`BENCHMARKS.md` 3.8): up the slow link once and down it once.
+- **Built:** a node keeps blobs that a program on its own machine gives
+  it, and offers them like any it fetched (7.9). Two things use that:
+  1. *Publishing* gives new blobs to the node beside the writer as well as
+     to the origin. Decision 4 holds as briefed. The coordinator signs
+     when the origin has everything, and the second trip is saved.
+  2. *Handing over by name* leaves the origin and the coordinator's
+     signature out. The name of a file's list of blocks says which bytes
+     are meant (decision 1), so a name passed from one program to another
+     is enough to read the file from whoever has it.
+- **Why not sign first and upload later?** That would give the short wait
+  to published versions too, and break the promise that a version, once
+  signed, can be read. The writer's machine could be switched off with
+  the only copy. Those who can live without the promise say so by handing
+  over instead of publishing.
+- **What handing over gives up:** the file is in no version, nobody vouches
+  for it but whoever passed on the name, and it lasts as long as a cache
+  keeps it. It is an error to need it later and not have published it,
+  and the message to a reader says so.
+- **What it does not give up:** every byte is checked against its name, on
+  every node, as always. No message between nodes is new.
+- **What it still needed when it was built:** the coordinator, as the
+  directory of who has which block. Since C16, nodes ask each other when
+  they cannot reach it.
+
+### C16. Reading must not stop when the main system cannot be reached
+
+- **Brief:** the coordinator is asked for the head before each query and is
+  the directory; the origin is the safety net. So a client that can reach
+  neither reads nothing, although its neighbours hold what it wants (C3,
+  C8).
+- **Why it matters:** machines that move, or stand where the line is bad,
+  are cut off as a matter of course. They often still reach each other, and
+  that is when passing data on is worth most.
+- **What only the coordinator could say:** which head is the newest, who
+  has which block, and where the others listen. The last two are facts
+  anyone can tell: a wrong answer costs time, because every block is
+  checked against its name. For the first, the signature vouches for a
+  head whoever shows it. What nobody else can say is that there is *no
+  newer one*.
+- **Built (7.10):** each node keeps the newest head with its catalog and
+  everybody's address ready, on disk too. When the coordinator does not
+  answer, it asks its neighbours who has a block, and compares heads with
+  them. When the coordinator is back, it has the last word again.
+- **What a reader is told.** Until now, no question asked at `/latest` was
+  answered on a version older than the newest accepted one (Q10). That
+  promise is kept: `/latest` then says that it cannot tell, and which
+  version can still be read by its number. The operator of a node can
+  choose to go on instead (`--keep-reading`), and those answers are
+  marked. The choice is made per node, because it depends on the reader:
+  for a robot's map an old version is better than none, for a report it is
+  not.
+- **What was not built: making new versions meanwhile.** Two groups that
+  cannot reach each other could each make a version 8. Settling that needs
+  agreement among nodes or a way to merge, and the brief leaves
+  multi-writer consensus out. What is made in the field can be handed over
+  (C15) and published later.
+- **No message is new.** A node of version 0.1.0 closes the connection when
+  it meets a message it does not know. So neighbours are asked with the
+  messages the coordinator is asked with (`WhoHas`, `GetHead`). A 0.1.0
+  node does not answer them and counts as one out of reach. The address
+  book has two new requests, which an older one refuses in peace (C12).
+- **What it costs.** While all is well: a node nobody reads from asks the
+  coordinator for the head every ten seconds, every node asks the address book
+  for everybody every 30 seconds, and each fetches the catalog of every new
+  version, whether it is read or not. While cut off, each question goes to
+  every neighbour (to 128 of them at most), where the directory took one. For
+  the groups this is meant for, that is nothing. For hundreds of nodes a
+  directory among the nodes would be the next step.
+- **What remains one machine:** the origin's only copy of a file that no
+  node has read, and the signing key.
 
 ---
 
@@ -656,7 +744,7 @@ elsewhere use an established library.
 | Q7 | **Simulation parameters.** The N at which the baseline bends is set by the origin's bandwidth relative to demand — an input, not a finding. | Listed in section 9. The origin is sized so it saturates inside the tested range; sensitivity runs vary it. |
 | Q8 | **Formal verification of the core.** The tool for it is not settled. | The core crate follows generic "easy to port and verify" rules (section 10). Tell me what the chosen tool requires and I will adjust. |
 | Q9 | **Several clients wanting the same not-yet-shared chunk at once** all fall through to the origin (nobody has it yet). | As briefed in every experiment arm. **Built since for `chorusdb` (C10):** the directory tracks who is fetching. Measured in the scale test before that: with 500 clients joining within 30 s and a far origin, 0.6% of questions (all in the first minute) take more than 5 s and make up 63% of all waiting. |
-| Q10 | **May an answer be a little out of date?** Today no question asked after a change is accepted is answered on the old version, and the price is one round trip to the coordinator before every question (C3). | Never out of date: the blocking check, as briefed. |
+| Q10 | **May an answer be a little out of date?** Today no question asked after a change is accepted is answered on the old version, and the price is one round trip to the coordinator before every question (C3). | Never out of date: the blocking check, as briefed. While the coordinator cannot be reached, no answer from `/latest`, or, where a node's operator chose so, the newest version known, marked as unconfirmed (C16). |
 
 ---
 
@@ -829,6 +917,7 @@ The brief's three, plus the ones it implies (marked +).
 | client ↔ client, client → origin | `Get{name}` → `Blob{name, bytes}` or `Missing{name}` | bulk | the only bulk transfer |
 | client → origin | `GetIfIdle{name}` → `Blob`, `Missing` or `Busy{name, retry after}` + | bulk or tiny | revised swarm only (C1): fetch from the origin unless it is busy |
 | client ↔ client | `HeadAnnounce{head}` | tiny | gossip push |
+| client ↔ client | `WhoHas{names}` → `Holders{name, itself or nobody}`; `GetHead` → `HeadIs{head}` + | tiny | `chorusdb` only, while the coordinator cannot be reached (C16): each client answers for itself |
 | client → origin | `Put{bytes, by}` → `Stored{name}` or `NotAllowed{why}` + | bulk | writer hands new data to the safety net (Q2). `by` is the writer's key and signature (7.7); absent in the experiments |
 | client → coordinator | `Commit{base version, manifest, by}` → `Committed{head}` / `Stale{head}` / `Rejected` / `NotAllowed{why}` + | tiny | optimistic write, signed by the writer (7.7) |
 | coordinator → origin | `Confirm{manifest}` → `Confirmed{ok}` + | tiny | durability check before signing (Q2); for files, the origin checks the catalog, every file list and every block it names |
@@ -836,8 +925,11 @@ The brief's three, plus the ones it implies (marked +).
 | writer → origin | `Check{names}` → `Lacking{names}` + | tiny | `chorusdb publish`: which blocks does the origin not hold yet? Only those are sent |
 | writer → origin | `Get{catalog of the current version}` (the ordinary block request) | small | `chorusdb add`, `replace`, `rm`, `ls`: a change to named files is made on the current list of files, which the writer does not have |
 | node → serving program | register `port` → `id`; resolve `id` → address + | tiny | the address book (C12). Not a node message: a separate, fixed-format exchange on the coordinator's port |
-| node → serving program | note → a short text + | tiny | the web address a swarm's files are read from, if they stay at one (C14). Same exchange as the address book |
-| node → web address | HTTP `GET` with `Range: bytes=a-b` → those bytes + | bulk | C14 only: a block of a file, fetched where the file already lies instead of from the origin |
+| node → serving program | note → a short text + | tiny | the web address a swarm's files are read from, if they stay at one (C14), and whether to ask first and to sign in there. Same exchange as the address book |
+| node → serving program | everyone → each node's `id` and address + | tiny | so that nodes find each other without the address book later (C16). Same exchange |
+| node → node | here `id`, `port` → yes or no + | tiny | "this is where I listen", said before the first message on a connection while the address book cannot be asked (C16). Same exchange, on the node's own port |
+| program → node on its machine | HTTP `PUT` of a file or of one blob → where to read it + | bulk | C15 only, never between machines: what was just made here is offered to other nodes from here |
+| node → web address | HTTP `GET` with `Range: bytes=a-b` → those bytes + | bulk | C14 only: a block of a file, fetched where the file already lies instead of from the origin. Signed, if it is a private bucket (7.8) |
 | indexer → web address | HTTP `GET` of a whole file; a list request in the form S3 uses + | bulk | C14 only: `chorusdb index` reads each file once to work out its list of blocks |
 | node → origin | `GetIfIdle` for a block of a file → `Busy`, or `Missing` ("not here: fetch it at the address") + | tiny | C14 only, and only where the operator said what the address can send: the origin counts what nodes fetch there and answers "busy" in the address's stead. No new message: the two answers already existed |
 
@@ -1000,6 +1092,9 @@ report per question) the start of a 500-client run suffers badly; see
 With a blocking pull, gossip is an optimisation (the manifest is already there
 when the next query starts), not the freshness guarantee. See C3.
 
+`chorusdb` also pulls when nobody has asked for ten seconds, and keeps the
+catalog of the newest head: see 7.10.
+
 ### 7.5 Writing one value
 
 ```
@@ -1148,9 +1243,16 @@ is what differs.
   origin counts one block's worth of sending per request, as if it had
   sent the block itself. Its "not here" for a block never reaches the
   client, which would take it to mean the block cannot be had.
-- **If the origin cannot be reached,** the questions in flight are
-  dropped and for 30 s blocks are fetched without asking. The address
-  may well still answer.
+- **If the origin cannot be reached, or does not answer such a question
+  within 3 seconds,** every block that waits for an answer is fetched at
+  the address without one, and for 30 s nobody asks. The address may well
+  still answer. Only the question is given 3 seconds: a block on its way
+  from the address has the time it needs.
+- **What has no place at the address comes from the origin or a
+  neighbour.** That is so for lists and catalogs, and for the blocks of a
+  file that was handed over (7.9). The layer tells the client which
+  requests are answered from elsewhere (`Net::elsewhere`). All others go to
+  the origin itself, and are given up on when that cannot be reached.
 - **`https://` is TLS by a library, checked the way the machine checks.**
   The reader (`chorusdb::web`) wraps the connection with `rustls`: TLS
   1.2 or 1.3, HTTP/1.1 inside, one handshake per kept-open connection.
@@ -1159,6 +1261,21 @@ is what differs.
   `SSL_CERT_FILE` names. There is no option to skip the check, and a
   server that fails it is sent no request. Such a failure is not tried
   again: it will not pass a moment later.
+- **A private bucket is read with each machine's own key**
+  (`chorusdb::sign_in`). The key cannot travel with the address, which
+  the serving program hands to anyone who asks. So the note says only
+  that signing in is needed, and for which region; a node that knows
+  nothing of these lines passes over them. The node takes the key from
+  where S3 tools keep it, and only if it was started with `--sign-in`:
+  the address is the swarm's choice, the key is the machine's, and the
+  person at the machine puts the two together. Each request is signed on
+  its own (AWS Signature Version 4: the path, the query, the host, the
+  range and the time) and sent in exactly the spelling that was signed.
+  A key kept in a file is read again for every request, a few
+  microseconds beside a block of 1 MiB, so a renewed one is used at once.
+  SHA-256 and HMAC come from the TLS library through its public
+  interface, so this brought no new dependency. A refusal that is about
+  the key is not tried again, and is told in the bucket's own word.
 - **A node that cannot read the address still reads from other nodes.**
   One machine may not trust a certificate, or have no route to the
   address, while its neighbours do. So when the origin's answer for a
@@ -1168,12 +1285,169 @@ is what differs.
   directory names as holding or fetching it, and gives up when none is
   left. With no such client the block is given up as before, with the
   reason. The same now holds in an ordinary swarm for a block of a
-  version the origin no longer keeps and a client still has.
+  version the origin no longer keeps and a client still has. A client that
+  can only wait for another one's fetch tells whoever asks it for the block
+  that it does not have it. Otherwise several could wait for each other in
+  a circle for a block that nobody has.
 - **`publish`, `add` and `replace` are refused** on such a swarm, with a
   line that says to put the file at the address and run `index`. `rm`
   and `ls` work: they only touch lists.
 - **The status page** names the address, counts the bytes fetched from
   it, the blocks it could not supply, and shows the last problem there.
+
+### 7.9 Files made on a node's own machine (`chorusdb hand`)
+
+Why: C15. A program on the machine gives a file, or single blobs, to the
+node there. (`chorusdb::http` takes them, `chorusdb::hand` sends them.)
+
+- **`PUT /hand/<name>`, a file.** The door cuts the body into 1 MiB blocks
+  as `publish` would, and hands each to the client as it comes in
+  (`Local::Keep`), so a large file is never held in memory whole. Then the
+  file's list of blocks. The client stores each like a blob it fetched and
+  sends the directory `Have`. The answer is `/file/<name of the list>/…`.
+- **`PUT /block/<name>`, one blob.** For a publisher. It is kept only if
+  its bytes have that name. The publisher sends each blob here just before
+  it sends it to the origin, and waits until the node has the last one
+  before it asks for the new version, so that the directory usually names
+  this node by the time anyone hears of the version. (If it does not yet,
+  a reader goes to the origin, as before.) The sending is done on a thread
+  of its own. If the node fails, or keeps the publish waiting for 20
+  seconds in all, it is given no more and the publish goes on without it.
+- **`GET /file/<name>/…`** reads a file by the name of its list, on any
+  node: the list is fetched and checked like any blob, then the blocks it
+  names. No head and no catalog are involved, so the coordinator is asked
+  only who has the blobs.
+- **Whether the node is of the right swarm is asked on each connection,**
+  before anything else is sent on it (`GET /hand`). A publish can last long
+  enough for another node to be started in the first one's place.
+- **"Taken" means that all of it is there.** What readers are using cannot
+  be evicted, so a file that was just taken in may have to go at once. When
+  the coordinator has answered (see below), the node checks that it still
+  has the list and every block. If not, the answer is 503.
+- **What is refused:** anything but a regular file, and anything whose real
+  place is in a store's folder, since the swarm's key lies there. The
+  program and the Python helper apply the same rule before they send.
+- **The answer to a hand-over waits for the coordinator.** The node asks
+  it for the head, which it sends after the `Have`s on the same
+  connection. The coordinator takes messages in the order they were sent,
+  so its reply shows that the directory is up to date. Whoever is given
+  the address can use it at once.
+- **Half the cache is the most** for one file, and for one publish. What is
+  handed over is evicted like anything else, least recently used first,
+  and one file should not drive out everything the node had.
+- **Only from this machine:** the sender's address must be a loopback
+  address or the very address the node was reached at, and the `Host` it names must be `localhost` or a number (a web
+  page can make its own host name lead to 127.0.0.1). A page that names
+  the number itself is stopped by its browser: before a `PUT` to another
+  site it sends `OPTIONS`, and the door answers 405.
+- **When nobody has it:** the directory names no one, the origin says
+  `Missing`, the neighbours are asked once themselves (one of them may be
+  cut off, and then the directory knows nothing of what it holds), and the
+  reader gets 404 with the reason. While the coordinator and the origin
+  cannot be reached, the neighbours are all there is to ask, and the
+  answer is 503: somebody out of reach may have it.
+
+### 7.10 Without the coordinator
+
+Why: C16. This is for `chorusdb` (`ClientConfig::deadlines` without
+`tables`). The clients of the experiments stop when the coordinator does.
+
+**Getting ready, while it is there.**
+
+- A client that has heard no head for five seconds pulls one, every ten
+  seconds. One second after a new head it fetches that version's catalog,
+  and keeps it from being evicted (unless it would fill more than a quarter
+  of the cache). The file lists and blocks are not fetched ahead. A catalog
+  that large may be gone when it is needed. So the program names a version
+  the coordinator has not confirmed only once it has the catalog, from its
+  memory, the cache or a neighbour.
+- The program asks the address book for everybody, 1, 2, 4, 8 and 16
+  seconds after it joined and then every 30 seconds.
+- Heads and addresses are written to the cache folder (`heads`, `swarm`;
+  see `crates/chorusdb/src/kept.rs`). A head is written before the client
+  answers anyone with it.
+
+**What counts as confirmed.** Only the very head the coordinator has named
+in answer to a question asked for that reader. What the client does with
+a head that is older than one it knows, or another one with the same
+number, depends on where it has its own from:
+
+- It *goes by* a head if the coordinator has named it, if it was started
+  with it while the coordinator was out, or if it has told a reader of it.
+  It does not go back from that one. The coordinator must have forgotten
+  it: its folder was put back to an older state. The client then confirms
+  nothing. A reader gets an error that names both versions, or, with
+  `--keep-reading`, the version the client goes by, not confirmed.
+- A head it has only heard of from neighbours, or found in its cache folder,
+  counts less than the coordinator's word. It is dropped, and not taken
+  from a neighbour again.
+
+A restart settles it: a client that finds the coordinator there goes by the
+first head that one names, whatever is in its cache folder.
+
+**Noticing.** If a connection is refused or closed, at once. If nothing is
+answered, 3 seconds after the oldest unanswered question, unless anything
+else was heard from the coordinator since. A slow origin is given its time:
+only if it has been quiet for a second is the coordinator asked whether it
+is there. If the coordinator is, a request the origin has not answered
+with a single byte for 30 seconds counts as lost and is sent again.
+
+**While cut off:**
+
+- *Knocking.* Every 2 seconds the client asks the coordinator and the
+  origin again. If the last knock was not answered it gives up the old
+  connection first, unless that opened less than 15 seconds ago: over a
+  slow link an answer on a new connection takes about six round trips, and
+  whoever starts anew every 2 seconds never gets one. It greets up to 16
+  neighbours it has not heard from and 3 of the others.
+- *Which version.* A greeting shows the newest signed head the client has
+  seen and asks for the neighbour's. Each moves up to the newer one if the
+  signature holds, and tells the other if its own is newer. A client
+  answers readers with the newest head **whose catalog it holds**: a head
+  alone is of no use to them. If it holds none yet (it has only just
+  joined), it names no version until a neighbour has given it one: 503,
+  after 3 seconds. It never answers with an older one than before, not
+  even after a restart (`Client::knowing`).
+- *Who has it.* `WhoHas` goes to all neighbours at once. The first to say
+  yes is asked for the blob, and later ones count as further sources. An
+  answer counts only for the neighbour that gave it. One that has not
+  answered after 3 seconds is not waited for again until it is heard from.
+  If a connection ends with a question on it, the question is asked once
+  more.
+- *Giving up.* A blob that nobody in reach has is given up on when 3
+  seconds have passed since the coordinator was last there: it may only be
+  starting again. Before that the neighbours are asked again if their
+  answers are older than a second, or if one that had it has gone, but
+  three times at most.
+- *Neighbours that fail.* One that says yes gets four times the time that
+  is to be expected, and between 5 and 20 seconds, longer while bytes come
+  in, and two minutes in all. After that, or after wrong bytes, it is not
+  asked for 30 seconds.
+
+**When the coordinator is heard from again,** the client sends it the
+names of everything it holds, asks it all that is still open, and pulls
+the head. Requests on their way to neighbours go on. If the coordinator
+had only missed the client, and not the other way round, it says so: a
+client it had counted as gone gets a `Welcome` that names the client
+itself, and announces what it holds again.
+
+**Starting while it is out.** A node with a cache folder from an earlier run
+starts as if it had just been cut off (`Client::carrying_on`). It gives
+itself an id from a range the address book never hands out from, at random,
+and keeps it: the address book takes it in when the node says where it is.
+It listens on the port it had last, and looks for the coordinator where
+`--join` says, not where it was last. When the coordinator is first heard
+from and shows an *older* head than the folder, it has the last word: its
+own folder was put back.
+
+**Addresses.** A node that cannot ask the address book tells every
+neighbour where it listens before the first message on a connection. If a
+node gets a message from one it has no address for, it closes that
+connection, which makes the other introduce itself. The address book also
+takes in a node it does not know. Its list may have been lost, or put back
+to an older state, and it could not answer that node otherwise. (If it has
+given the id to another node by then, both use it, until one of them is
+started again.)
 
 ---
 
@@ -1264,9 +1538,16 @@ What happens when a peer is not there:
 - before each send the writer looks whether the other side has closed the
   connection, because the first send to a closed peer succeeds in TCP;
 - a reader whose connection ends tells its node the same;
-- the client then asks someone else for what it was waiting for, joins
-  again if it was the coordinator that went, and waits and retries if it
-  was the origin.
+- the client then asks someone else for what it was waiting for. If it was
+  the coordinator that went, it goes on without it (7.10). If it was the
+  origin, it waits and tries again.
+
+A link can also go dead without a word: no connection breaks, and nothing
+arrives. TCP by itself notices after many minutes. Here the client notices
+that a question is not answered and has the connection dropped
+(`Net::reset`), so that the next message goes out on a new one. The other
+side sees a second connection from the same node, takes the first for dead,
+and drops the one it was answering on too.
 
 The sender id in the hello is taken on trust (C12).
 
@@ -1286,6 +1567,20 @@ The checks:
   program is stopped and comes back from its folder.
 - `examples/orders22/separate.py`: the same with real DuckDB and the 22 Orders-22
   questions.
+- `crates/node/tests/chaos.rs`: the real client, coordinator and origin on
+  a played network, clock and disk, where programs crash, machines lose
+  power, links are slow, go silent or refuse, groups are cut off from each
+  other, blocks vanish and some nodes lie. In one run of four the files lie
+  in a bucket that a node may not reach, and in one of four the main system
+  can be put back to an older state. Every read is checked: the right bytes
+  or an error, never an older version than before, none called confirmed
+  that the main system did not name while the reader waited, none named
+  without its list of files, and an end in good time. When the failures stop,
+  everything has to work again. A run follows from one number, so what it
+  finds can be repeated. Each test run does 300 of them; 30,000 were run
+  for this version.
+- `examples/alone/chaos.py`: the same idea with real programs on real TCP,
+  with kills, frozen programs and links cut by the firewall.
 
 Not yet tried: machines that are actually far apart. Every test so far
 runs the separate programs on one machine.
@@ -1356,6 +1651,7 @@ In the table prototype only (the experiments): schema changes; appends and
 deletes (only in-place value changes); more than one table; compression.
 `chorusdb` serves files, so all four are whatever the files hold.
 
-Handled since the first draft of this list: a node that stops answering or
-goes away (9.2), for `chorusdb`. The experiment arms have no time-outs,
+Handled since the first draft of this list, for `chorusdb`: a node that
+stops answering or goes away (9.2), and reading while the coordinator and
+the origin are out of reach (7.10). The experiment arms have no time-outs,
 because no node fails in them.

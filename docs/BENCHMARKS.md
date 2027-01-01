@@ -489,6 +489,79 @@ other two workloads.
 comparable to published TPC-H Benchmark results, as this implementation
 does not comply with all requirements of the TPC-H Benchmark.</sub>
 
+### 3.8 Passing a new file to a neighbour
+
+Another question than the ones above: one machine has just made a file,
+and two machines next to it want it. The origin and the coordinator are
+far away: 50 Mbit/s each way, 100 ms for a question and its answer. The
+file is a Parquet file of 60 MB, and each neighbour asks DuckDB a question
+that reads all of it. The clock starts when the file is ready on the disk
+of the machine that made it. Three runs each, all answers right.
+
+| The file is | first neighbour has its answer after | second neighbour | sent to the far side | sent by the far side |
+|---|---:|---:|---:|---:|
+| published, and read from the origin (`chorusdb add --no-node`) | 21.1 s (21.1 s to 21.2 s) | 21.9 s (21.9 s to 22.0 s) | 60 MB | 60 MB |
+| published, with the new blocks given to the node beside the writer too (`chorusdb add`) | 11.6 s (11.5 s to 11.6 s) | 12.4 s | 60 MB | 2.3 MB |
+| handed over, not published (`chorusdb hand`) | 0.8 s (0.8 s to 0.9 s) | 1.4 s (1.4 s to 1.5 s) | 0 MB | 0 MB |
+
+The table gives the middle run, and the lowest and highest where they
+differ.
+
+- **Publishing takes 10.6 s of this whatever is done after it.** The
+  origin must have the whole file before a version is signed. Giving the
+  blocks to the node beside the writer saves the second trip over the slow
+  link, not the first.
+- **A file that is handed over does not touch the slow link.** What is
+  given up for that is in [USAGE.md](USAGE.md), section 5: it is in no
+  version, nobody has signed it, and it is gone when no node keeps it.
+- **With the main system next door there is little to gain.** That was
+  not measured.
+- The link is made up, and the nodes share one machine: between real
+  machines, a neighbour is as fast as the network between them.
+
+Run it again:
+`python3 examples/handover/check.py --chorusdb target/release/chorusdb --mb 60`.
+The runs are in `results/handover/runs.csv`.
+
+### 3.9 Reading without the main system
+
+Not a race this time, but a question: what do readers notice when the
+machine that runs `chorusdb serve` is gone? One main system and eight
+nodes ("robots") with cache folders, all real programs on one machine
+without a made-up link, eight files of up to 12 MB, and a reader on each
+robot.
+Six robots were started with `--keep-reading`, two without. The highest
+value of three runs, and the lowest where it differs:
+
+| What happens | How long it takes |
+|---|---:|
+| The main system is killed. A robot answers `/latest/` from its own copy (`--keep-reading`) | 0.05 s (0.02 s) |
+| The same without `--keep-reading`: `/latest/` says that the main system is out, and which version can be read | 3.0 s |
+| Every robot reads all eight files, from whichever robot has them: the slowest answer | 0.1 s |
+| All eight robots are stopped and started again without the main system | 0.2 s |
+| A file made now is handed over and read by the other robots: the slowest answer | under 0.05 s |
+| A file nobody has: the reader is told so | under 0.05 s |
+| The robots are split into two groups by links that go dead without a word. What only the other group has: the reader is told so | 3.0 s |
+| The groups can reach each other again: all have read what the other group made | 0.4 s (0.2 s) |
+| The main system is back with a new version: every robot answers with that one, confirmed | 1.8 s (1.7 s) |
+
+- **The three seconds are chosen, not measured.** So long is a main system
+  given that is only being started again, and so long is a robot waited
+  for that says nothing. After the first question it is not waited for
+  again.
+- **Before these measurements comes a storm** of 20 seconds, in which
+  robots and the main system were killed (63 and 15 times in the three
+  runs), programs were frozen (31 times) and links went dead (88 times)
+  while everybody read. Of 11,788 right answers, 4,125 were given without
+  the main system. No answer was wrong.
+- **Between machines it takes longer.** Here a message needs no time at
+  all. Real radio links also get slow before they break. That was not
+  measured.
+
+Run it again (as root, for the links):
+`python3 examples/alone/chaos.py --chorusdb target/release/chorusdb`.
+The runs are in `results/alone/runs.csv`.
+
 ---
 
 ## 4. What these runs do not show
@@ -681,4 +754,5 @@ This is not a ClickBench result and was not submitted to ClickBench.
 
 [benchmarks/README.md](../benchmarks/README.md) has the commands. The raw
 files behind every table and chart here are in `results/standard/`: one
-row per question asked, and one row per run.
+row per question asked, and one row per run. Section 3.8 has its own
+script and its own file, named there.

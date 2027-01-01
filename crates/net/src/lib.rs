@@ -58,6 +58,21 @@ pub trait Net {
     /// done. The simulator returns the modelled duration for this node's CPU
     /// speed; a real transport returns 0 because the work took real time.
     fn cpu_time(&self, work: Work) -> Micros;
+    /// `peer` has not answered for so long that the connection to it is not
+    /// to be relied on: drop it, with whatever is still on its way, and open
+    /// a new one for the next message. (After a link has been dead for a
+    /// while, an old connection takes about as long again to notice that it
+    /// is back.) One that has only just been opened is kept: over a slow
+    /// link the answer may still be on its way. Nothing to do for a
+    /// transport without connections.
+    fn reset(&mut self, _peer: NodeId) {}
+    /// Whether a request for the blob `name` that is sent to `peer` is
+    /// answered from somewhere else (a web address, say). Its answer then
+    /// comes, and says that it is from `peer`, even if `peer` itself cannot
+    /// be reached.
+    fn elsewhere(&self, _peer: NodeId, _name: &chorusdb_core::Hash) -> bool {
+        false
+    }
 }
 
 /// A request handed to a node by the program it runs in, not by the
@@ -80,4 +95,7 @@ pub trait Node: Send {
     /// connection closed, or it could not be reached. Messages sent to it
     /// since may be lost. The simulator never calls this.
     fn on_unreachable(&mut self, _peer: NodeId, _net: &mut dyn Net) {}
+    /// Called by a transport while a long message from `peer` is still
+    /// coming in: `peer` is slow, not gone.
+    fn on_progress(&mut self, _peer: NodeId, _net: &mut dyn Net) {}
 }

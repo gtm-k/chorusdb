@@ -18,7 +18,7 @@ use chorusdb_node::coordinator::{Coordinator, CoordinatorStats};
 use chorusdb_node::origin::{Admission, Origin, OriginStats};
 use chorusdb_node::{shared, Shared};
 
-use crate::node::{client_config, NodeDoor};
+use crate::node::{client_config, taking, DoorOptions, NodeDoor};
 use crate::publish::Published;
 use crate::{listen_on, random_seed};
 
@@ -146,7 +146,14 @@ pub fn start(published: &Published, options: &Options) -> io::Result<LocalSwarm>
         let port = if options.first_port == 0 { 0 } else { options.first_port + i as u16 };
         let listener = listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), "--port P")?;
         let door = cluster.door(client_id(i)).expect("the node was just spawned");
-        let door = NodeDoor::open(listener, door, report.clone(), format!("node {}", i + 1), options.timeout)?;
+        let door_options = DoorOptions {
+            label: format!("node {}", i + 1),
+            timeout: options.timeout,
+            taking: taking(options.sharing, key, options.cache_bytes),
+            keep_reading: false,
+            source: None,
+        };
+        let door = NodeDoor::open(listener, door, report.clone(), door_options)?;
         local.push(LocalNode { http: door.addr(), report, door });
     }
     Ok(LocalSwarm { cluster, nodes: local, origin: origin_stats, coordinator: coordinator_stats, key })

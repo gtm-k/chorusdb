@@ -56,17 +56,32 @@ impl Answer {
 
 /// One request on its own connection.
 pub fn http(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str)]) -> Answer {
+    let mut all = vec![("Host", "test")];
+    all.extend(headers);
+    send(addr, method, target, &all, &[])
+}
+
+/// A `PUT` of `body`, as a program on this machine sends it.
+pub fn put(addr: SocketAddr, target: &str, body: &[u8]) -> Answer {
+    send(addr, "PUT", target, &[("Host", &addr.to_string()), ("Content-Length", &body.len().to_string())], body)
+}
+
+/// One request with exactly these headers and this body.
+pub fn send(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let mut req = format!("{method} {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
+    let mut req = format!("{method} {target} HTTP/1.1\r\nConnection: close\r\n");
     for (n, v) in headers {
         req.push_str(&format!("{n}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
+    // In one piece. A request that is refused for its headers may be answered,
+    // and the connection closed, before a second piece is sent.
+    stream.write_all(&[req.as_bytes(), body].concat()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
     let mut input = BufReader::new(stream);
     let mut line = String::new();
-    input.read_line(&mut line).unwrap();
+    input.read_line(&mut line).unwrap_or_else(|e| panic!("no answer to {method} {target}: {e}"));
     let status: u16 = line.split(' ').nth(1).unwrap().parse().unwrap();
     let mut headers = Vec::new();
     loop {

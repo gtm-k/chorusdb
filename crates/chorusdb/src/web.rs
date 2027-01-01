@@ -14,7 +14,7 @@
 //! ## `https://`
 //!
 //! The encryption, and the checking of who the server is, are done by the
-//! `rustls` library (with `ring` under it), not by code written here: this
+//! `rustls` library (with `aws-lc-rs` under it), not by code written here: this
 //! project does not write its own cryptography. A server's certificate is
 //! checked against the certificate authorities this machine trusts, for
 //! the host's name and for its dates. `rustls-native-certs` reads the
@@ -27,9 +27,14 @@
 //!
 //! * No redirect is followed: the error names where the server pointed.
 //! * No proxy is used: `HTTPS_PROXY` and its like are not read.
-//! * No sign-in of any kind. The address is handed to every node of a
-//!   swarm, so it must not hold a secret: one with a user name or a `?`
-//!   part is refused.
+//! * No secret in the address. It is handed to every node of a swarm, so
+//!   one with a user name or a `?` part is refused.
+//!
+//! ## Private buckets
+//!
+//! A bucket that wants its requests signed gets them signed, with a key
+//! that each machine keeps for itself: see [`crate::sign_in`]. No other way
+//! of signing in is known here.
 //!
 //! Nothing read here is trusted because of where it came from. A node
 //! checks every block against its name before using it.
@@ -40,9 +45,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rustls::pki_types::ServerName;
+
+use crate::sign_in::{plain_target, SignIn};
 
 /// How long connecting may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -52,6 +59,8 @@ const QUIET_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LINE: u64 = 16 * 1024;
 /// Most header lines of an answer.
 const MAX_HEADERS: usize = 200;
+/// Most bytes read of what a bucket says about a request it refused.
+const MAX_REASON: u64 = 8 * 1024;
 /// Pauses before a request that failed in a passing way is made again.
 const PAUSES: [Duration; 2] = [Duration::from_millis(200), Duration::from_secs(1)];
 
@@ -169,7 +178,7 @@ impl Address {
     }
 
     /// The host without the brackets of an IPv6 address.
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         self.host.trim_start_matches('[').trim_end_matches(']')
     }
 
@@ -222,6 +231,27 @@ impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let scheme = if self.secure { "https" } else { "http" };
         write!(f, "{scheme}://{}{}", self.host_line(), self.base)
+    }
+}
+
+/// A web address, and how this machine signs in there.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// The address.
+    pub address: Address,
+    /// `None`: requests are sent as they are, which anyone may do.
+    pub sign_in: Option<Arc<SignIn>>,
+}
+
+impl From<Address> for Site {
+    fn from(address: Address) -> Site {
+        Site { address, sign_in: None }
+    }
+}
+
+impl From<&Address> for Site {
+    fn from(address: &Address) -> Site {
+        address.clone().into()
     }
 }
 
@@ -343,7 +373,7 @@ impl Drop for Conn {
 
 /// `text` with every byte that is neither a letter, a digit nor one of
 /// `keep` written as `%XX`.
-fn escaped(text: &str, keep: &[u8]) -> String {
+pub(crate) fn escaped(text: &str, keep: &[u8]) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || keep.contains(&b) {
@@ -384,7 +414,12 @@ pub enum WebError {
         code: u16,
         /// Where the server pointed, if it did.
         location: Option<String>,
+        /// To a signed request: the word the bucket has for what is wrong
+        /// (`AccessDenied`, say). Letters and digits only.
+        reason: Option<String>,
     },
+    /// The request could not be signed, so it was not sent.
+    SignIn(String),
     /// The answer could not be understood, or is not what was asked for.
     Answer(String),
     /// An `https://` server was reached, and refused: its certificate is
@@ -398,8 +433,32 @@ impl WebError {
         match self {
             WebError::Io(_) => true,
             WebError::Status { code, .. } => matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
-            WebError::Answer(_) | WebError::Secure(_) => false,
+            WebError::Answer(_) | WebError::Secure(_) | WebError::SignIn(_) => false,
         }
+    }
+}
+
+/// What a bucket means by `reason`, one of the words S3 has for refusing a
+/// signed request.
+fn in_words(reason: &str) -> &'static str {
+    match reason {
+        "AccessDenied" | "AllAccessDisabled" => {
+            "this machine's key does not open this, or there is no such file and the key may not know that"
+        }
+        "InvalidAccessKeyId" => "the server does not know this machine's key",
+        "SignatureDoesNotMatch" => "the secret half of this machine's key is not the right one for its id",
+        "ExpiredToken" | "TokenRefreshRequired" => "this machine's key has run out: put a new one in its place",
+        "InvalidToken" => "the session token (AWS_SESSION_TOKEN) does not go with this machine's key",
+        "RequestTimeTooSkewed" | "RequestExpired" => "this machine's clock is wrong, so its signature does not count",
+        "AuthorizationHeaderMalformed" => {
+            "the request was signed for the wrong region, most likely: name the bucket's own with --region"
+        }
+        "PermanentRedirect" | "TemporaryRedirect" => {
+            "the bucket is in another region: give the address that has its region in it"
+        }
+        "NoSuchBucket" => "there is no bucket of that name there",
+        "SlowDown" => "the server asks for fewer requests",
+        _ => "the server refused",
     }
 }
 
@@ -408,17 +467,20 @@ impl fmt::Display for WebError {
         match self {
             WebError::Io(e) => write!(f, "{e}"),
             WebError::Status { code: 404, .. } => write!(f, "there is no such file there (404)"),
-            WebError::Status { code: 401 | 403, .. } => {
-                write!(f, "the server does not let this be read without signing in (403)")
+            WebError::Status { code, reason: Some(reason), .. } => {
+                write!(f, "{} ({code}, {reason})", in_words(reason))
+            }
+            WebError::Status { code: code @ (401 | 403), .. } => {
+                write!(f, "the server does not let this be read without signing in ({code})")
             }
             WebError::Status { code: 416, .. } => {
                 write!(f, "the file there is shorter than the part asked for (416)")
             }
-            WebError::Status { code, location: Some(to) } => {
+            WebError::Status { code, location: Some(to), .. } => {
                 write!(f, "the server points to another address ({code}, {to}); give that address instead")
             }
-            WebError::Status { code, location: None } => write!(f, "the server answered {code}"),
-            WebError::Answer(what) | WebError::Secure(what) => write!(f, "{what}"),
+            WebError::Status { code, location: None, .. } => write!(f, "the server answered {code}"),
+            WebError::Answer(what) | WebError::Secure(what) | WebError::SignIn(what) => write!(f, "{what}"),
         }
     }
 }
@@ -469,13 +531,13 @@ fn read_line(input: &mut impl BufRead) -> io::Result<String> {
 
 /// What stands before the body of an answer.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Head {
-    code: u16,
+pub(crate) struct Head {
+    pub(crate) code: u16,
     /// The body's length, if the server said it.
-    length: Option<u64>,
+    pub(crate) length: Option<u64>,
     chunked: bool,
     /// The connection ends with this answer.
-    close: bool,
+    pub(crate) close: bool,
     /// First and last byte of the part sent, if the server said it.
     part: Option<(u64, u64)>,
     location: Option<String>,
@@ -488,7 +550,7 @@ fn parse_part(value: &str) -> Option<(u64, u64)> {
     Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
 }
 
-fn read_head(input: &mut impl BufRead) -> io::Result<Head> {
+pub(crate) fn read_head(input: &mut impl BufRead) -> io::Result<Head> {
     loop {
         let first = read_line(input)?;
         let mut parts = first.split_whitespace();
@@ -537,6 +599,17 @@ fn read_head(input: &mut impl BufRead) -> io::Result<Head> {
             return Ok(head);
         }
     }
+}
+
+/// The word in `<Code>` of a bucket's answer to a request it refused.
+///
+/// Only a plain word is taken: the answer may repeat parts of the request
+/// that signed it, and those are nobody's to see.
+fn reason_in(answer: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(answer);
+    let word = text.split_once("<Code>")?.1.split_once("</Code>")?.0.trim();
+    let plain = !word.is_empty() && word.len() <= 64 && word.bytes().all(|b| b.is_ascii_alphanumeric());
+    plain.then(|| word.to_string())
 }
 
 enum Framing {
@@ -640,6 +713,8 @@ impl Read for Body {
 /// Reads from one web address, one request at a time.
 pub struct Fetcher {
     address: Address,
+    /// How this machine signs in there, if it does.
+    sign_in: Option<Arc<SignIn>>,
     /// A connection the server left open, to use for the next request.
     idle: Option<BufReader<Conn>>,
     /// How an `https://` server is checked. `None`: the way this machine
@@ -648,19 +723,20 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
-    /// A reader of `address`. Nothing is connected until the first read.
+    /// A reader of `site`. Nothing is connected until the first read.
     ///
     /// An `https://` server is checked against the certificate authorities
     /// this machine trusts.
-    pub fn new(address: Address) -> Fetcher {
-        Fetcher { address, idle: None, trust: None }
+    pub fn new(site: impl Into<Site>) -> Fetcher {
+        let Site { address, sign_in } = site.into();
+        Fetcher { address, sign_in, idle: None, trust: None }
     }
 
     /// A reader of `address` that accepts an `https://` server only if its
     /// certificate leads back to one of `roots`.
     #[cfg(test)]
     fn trusting(address: Address, roots: rustls::RootCertStore) -> Fetcher {
-        Fetcher { address, idle: None, trust: Some(trusting(roots).expect("settings")) }
+        Fetcher { trust: Some(trusting(roots).expect("settings")), ..Fetcher::new(address) }
     }
 
     /// The address read from.
@@ -668,18 +744,39 @@ impl Fetcher {
         &self.address
     }
 
+    /// The request for `target`, or for bytes `part.0 ..= part.1` of it:
+    /// signed, if this machine signs in at this address.
+    fn request(&self, target: &str, part: Option<(u64, u64)>) -> Result<String, WebError> {
+        let host = self.address.host_line();
+        let range = part.map(|(first, last)| format!("bytes={first}-{last}"));
+        let (target, signature) = match &self.sign_in {
+            None => (target.to_string(), Vec::new()),
+            Some(sign_in) => {
+                let target = plain_target(target)
+                    .ok_or_else(|| WebError::Answer(format!("{}: bad % in the address", self.address)))?;
+                let lines =
+                    sign_in.lines(SystemTime::now(), &host, &target, range.as_deref()).map_err(WebError::SignIn)?;
+                (target, lines)
+            }
+        };
+        let mut request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: chorusdb/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Some(range) = range {
+            request.push_str(&format!("Range: {range}\r\n"));
+        }
+        for (name, value) in signature {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        Ok(request)
+    }
+
     /// Ask for `target`, or for bytes `part.0 ..= part.1` of it, and read
     /// the head of the answer.
     fn ask(&mut self, target: &str, part: Option<(u64, u64)>) -> Result<(Head, BufReader<Conn>), WebError> {
-        let mut request = format!(
-            "GET {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: chorusdb/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n",
-            self.address.host_line(),
-            env!("CARGO_PKG_VERSION")
-        );
-        if let Some((first, last)) = part {
-            request.push_str(&format!("Range: bytes={first}-{last}\r\n"));
-        }
-        request.push_str("\r\n");
+        let request = self.request(target, part)?;
         // A connection left open may have been closed by the server since:
         // a request that fails on one is made once more on a new one.
         let mut idle = self.idle.take();
@@ -696,6 +793,18 @@ impl Fetcher {
                 Err(e) => return Err(WebError::Io(e)),
             }
         }
+    }
+
+    /// The answer with this head is not the one hoped for. A bucket says why
+    /// it refused a signed request in the body; without that, a wrong clock
+    /// and a wrong key look the same.
+    fn refused(&self, head: Head, conn: BufReader<Conn>) -> WebError {
+        let mut text = Vec::new();
+        if self.sign_in.is_some() {
+            // Whatever part of it can be read will do.
+            let _ = Body::new(conn, &head).take(MAX_REASON).read_to_end(&mut text);
+        }
+        WebError::Status { code: head.code, location: head.location, reason: reason_in(&text) }
     }
 
     /// Bytes `first .. first + len` of the file at `path`.
@@ -723,7 +832,7 @@ impl Fetcher {
                      requests for a part, or the file there is not the one that was indexed"
                 )))
             }
-            code => return Err(WebError::Status { code, location: head.location }),
+            _ => return Err(self.refused(head, conn)),
         }
         if head.length.is_some_and(|n| n != u64::from(len)) {
             return Err(WebError::Answer(format!("asked for {len} bytes of {path}, the server sent another amount")));
@@ -740,7 +849,7 @@ impl Fetcher {
     pub fn whole(&mut self, path: &str) -> Result<(Body, Option<u64>), WebError> {
         let (head, conn) = self.ask(&self.address.target(path), None)?;
         if head.code != 200 {
-            return Err(WebError::Status { code: head.code, location: head.location });
+            return Err(self.refused(head, conn));
         }
         let length = if head.chunked { None } else { head.length };
         Ok((Body::new(conn, &head), length))
@@ -757,7 +866,7 @@ impl Fetcher {
     pub fn text(&mut self, target: &str, most: usize) -> Result<Vec<u8>, WebError> {
         let (head, conn) = self.ask(target, None)?;
         if head.code != 200 {
-            return Err(WebError::Status { code: head.code, location: head.location });
+            return Err(self.refused(head, conn));
         }
         let mut body = Body::new(conn, &head);
         let mut bytes = Vec::new();
@@ -1158,6 +1267,64 @@ mod tests {
         assert!(seen[0].contains("Range: bytes=10-14\r\n") && seen[0].contains("Host: 127.0.0.1:"));
         assert!(seen[1].starts_with("GET /base/dir/b%20c.bin HTTP/1.1\r\n"));
         assert!(seen[1].contains("Range: bytes=20-24\r\n"));
+    }
+
+    #[test]
+    fn a_private_bucket_gets_signed_requests_and_its_reason_for_refusing_one_is_told() {
+        let refusal = |code: u16, body: &str| {
+            format!("HTTP/1.1 {code} No\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let error = |word: &str| {
+            format!("<?xml version=\"1.0\"?><Error><Code>{word}</Code><StringToSign>private</StringToSign></Error>")
+        };
+        let (address, server) = scripted(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nab".to_vec(),
+            refusal(403, &error("SignatureDoesNotMatch")),
+            refusal(400, &error("ExpiredToken")),
+            refusal(403, &error("private words")),
+            refusal(403, ""),
+            b"HTTP/1.1 307 Elsewhere\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
+        let secret = "do-not-send-this";
+        let sign_in = Some(Arc::new(crate::sign_in::tests::sign_in_with(secret)));
+        let mut fetcher = Fetcher::new(Site { address: address.clone(), sign_in });
+        assert_eq!(fetcher.range("year=2024/a.bin", 0, 2).unwrap(), b"ab");
+        // A refusal that is about the key is final, and is told in words.
+        let mut tries = 0;
+        let why = patiently(|| {
+            tries += 1;
+            fetcher.range("a.bin", 0, 2)
+        });
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("secret half") && why.contains("403, SignatureDoesNotMatch"), "{why}");
+        assert_eq!(tries, 1);
+        assert!(fetcher.whole("a.bin").err().unwrap().to_string().contains("has run out"));
+        // Only a plain word is repeated.
+        for _ in 0..2 {
+            let why = fetcher.text("/", 100).unwrap_err().to_string();
+            assert!(why.contains("(403)") && !why.contains("private"), "{why}");
+        }
+        // A signed request is not taken to another server.
+        let why = fetcher.range("a.bin", 0, 2).unwrap_err().to_string();
+        assert!(why.contains("points to another address"), "{why}");
+
+        let (seen, _) = server.join().unwrap();
+        assert_eq!(seen.len(), 6);
+        // It is sent in the one spelling that is signed, and says by whom.
+        assert!(seen[0].starts_with("GET /base/year%3D2024/a.bin HTTP/1.1\r\n"), "{}", seen[0]);
+        for request in &seen {
+            assert!(
+                request.contains("\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"),
+                "{request}"
+            );
+            assert!(!request.contains(secret), "{request}");
+        }
+
+        // Without a key, nothing is signed, and a refusal says what is missing.
+        let (address, server) = scripted(vec![refusal(403, &error("AccessDenied"))]);
+        let why = Fetcher::new(address).range("a.bin", 0, 2).unwrap_err().to_string();
+        assert!(why.contains("without signing in"), "{why}");
+        assert!(!server.join().unwrap().0[0].contains("Authorization"));
     }
 
     #[test]

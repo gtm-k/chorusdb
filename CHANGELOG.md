@@ -8,6 +8,86 @@ and the version numbers follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+
+- **Read files that stay in a private bucket.** With `--sign-in` on
+  `serve`, `index` and `node`, a swarm can sit in front of a bucket on
+  Amazon S3, or on a store that signs requests the same way. Each machine
+  signs in with its own key, from the environment or
+  `~/.aws/credentials`; the swarm never sees one. Reading from a node
+  stays open: whoever can reach a node can read what it fetched, with or
+  without a key to the bucket. Tested against an S3 server on one machine,
+  not yet against a cloud provider. From Python: `join(..., sign_in=True)`.
+- **Pass a new file straight to a neighbour.** `chorusdb hand <file>` gives
+  a file to the node on your machine and prints an address. On any
+  machine with a node of the same swarm the file is read at that address
+  from yours, without going through the origin. The address contains the
+  file's hash, so a reader gets exactly that file. It is not published and
+  not kept for good. With the main system 50 Mbit/s away, a neighbour had
+  its answer from a new 60 MB file after 0.8 s instead of 21 s. From
+  Python: `hand` and `handed`.
+- **A new version can be read from the writer's machine.** If a node of the
+  same swarm runs there, `publish`, `add` and `replace` give it the new
+  blocks as well as the origin (12 s instead of 21 s in the same test).
+  They look for it at `127.0.0.1:7979`; `--node` names another address and
+  `--no-node` turns this off.
+
+- **Reading goes on when the main system cannot be reached.** If the
+  machine that runs `chorusdb serve` is off or out of reach, nodes read
+  from their own cache and from each other. They keep the newest signed
+  version with its list of files, and each other's addresses, ready for
+  that. With `--cache` they can also be stopped and started again
+  meanwhile. When it is back, they notice within seconds.
+- **`--keep-reading`** for `chorusdb node` (`keep_reading=True` from
+  Python). Without the main system nobody can say whether there is a newer
+  version. A node started with this switch then answers `/latest/` with
+  the newest version it knows and can read, and marks the answer with the
+  header `Chorusdb-Unconfirmed`. Without it, see "Changed".
+
+### Changed
+
+- While the main system cannot be reached, `/latest/` answers after at
+  most three seconds with an error that names the version that can still
+  be read. It used to wait, for up to ten minutes.
+- If the main system was put back to an older state (a backup), a node that
+  knows a later version answers `/latest/` with an error that names both,
+  until the node is started again. With `--keep-reading` it answers from
+  the later one, marked as unconfirmed. It used to give out the later one
+  as the newest.
+- A block that no node in reach has fails within seconds while the main
+  system is out, with the reason. That used to wait as well.
+- `chorusdb hand`, and reading what was handed over, no longer need the
+  main system.
+- A node with a cache folder listens for other nodes on the port it had
+  last time, if that is free and `--listen` does not name another.
+
+### Fixed
+
+- A connection between programs that went dead without being closed (a
+  cable pulled, a machine out of range) could hold up a reader for many
+  minutes. It is now replaced after seconds.
+- A message that was lost right after another one was not reported to the
+  node, which could then wait for an answer that never came.
+- A node could forget that another one was waiting for a block from it. The
+  other then waited up to 15 seconds before it asked elsewhere.
+- After one lost message, the coordinator could take a node for gone and
+  forget what it holds, without the node noticing. Files that only that
+  node had could then not be found.
+- If the main system lost its list of nodes, or the last lines of it in a
+  power cut, it could not answer the nodes that were running until they
+  were started again.
+- With files in a bucket and `--source-mbit` set, a reader could wait for
+  minutes if the main system went silent. The node now reads from the
+  bucket without asking after three seconds.
+- If several nodes asked at the same time for something that nobody has any
+  more, they could wait for each other. Their readers were then told only
+  after 15 seconds or more. Nodes no longer wait like that.
+- A node that was refused many times in a row could take a source for far
+  slower than it is.
+- `publish`, `add` and `replace` on a swarm whose files stay at a web
+  address name that address on one line. With `--source-mbit`, the message
+  used to have a stray line in it.
+
 ## [0.1.0] - 2026-12-20
 
 The first release, as an experimental research preview. It has been run

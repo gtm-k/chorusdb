@@ -231,6 +231,61 @@ over several files, or a tool that does not send the tag back (Polars),
 can meet the new version in the middle. A node keeps answering at
 `/v/<number>/` for each version it has read since it started.
 
+### Passing a new file straight to a neighbour
+
+A program that has just worked something out can give it to the others
+without waiting for the main system. `hand` gives a file to the node on
+this machine and prints an address for it:
+
+```bash
+chorusdb hand result.parquet
+```
+
+Send that address (`/file/<hash>/result.parquet`) to whoever needs the
+file. On any machine with a node of the same swarm it is read from that
+node:
+
+```sql
+SELECT * FROM 'http://127.0.0.1:7979/file/<hash>/result.parquet';
+```
+
+The bytes come from your machine and are checked on the way. Nothing goes
+to the origin and no version is made, so the file is there only while a
+node keeps it. In a test with a main system 50 Mbit/s away, a neighbour
+had its answer from a new 60 MB file 0.8 s after it was ready. Published
+and read from the origin it took 21 s
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md), 3.8).
+
+`publish`, `add` and `replace` use the same way: new blocks go to the
+origin as always, and to the node on the writer's machine too, so that
+neighbours can read the new version from there (12 s in the same test).
+
+### When the main system cannot be reached
+
+Nodes go on reading, from their own cache and from each other. Each one
+keeps what it needs for that ready: the newest signed version with its
+list of files, and the addresses of the other nodes. A robot that drives
+out of range, or a site whose line is down, still has every file that
+some node in reach holds, and `chorusdb hand` still passes on new ones.
+
+One thing a node cannot know by itself is whether there is a newer
+version. So without the main system `/latest/` answers with a clear no
+after at most three seconds, and names the version that can still be
+read at `/v/<number>/`. If you would rather go on with the newest
+version the node knows, start it with `--keep-reading`:
+
+```bash
+chorusdb node --join HOST:7400 --key KEY --cache ~/.chorusdb-cache --keep-reading
+```
+
+With `--cache`, a node can even be stopped and started again meanwhile.
+When the main system is back, nodes notice within seconds and there is
+nothing to clean up. New versions cannot be made while it is out. Real
+programs were killed, frozen and cut off from each other to test this:
+[examples/alone](examples/alone).
+
+### From other formats
+
 If your data is CSV, JSON or in a database, `examples/load` turns it into
 sorted Parquet and publishes it. All of this, step by step, is in
 [docs/USAGE.md](docs/USAGE.md).
@@ -251,9 +306,11 @@ chorusdb index --all --join HOST:7400 --key KEY
 
 Nodes are started as above. `index` reads the files once and copies
 nothing; run it again when files there change. The address may start
-with `http://` or `https://`, and must be readable without signing in:
-private buckets are not supported yet
-([docs/USAGE.md](docs/USAGE.md), section 3).
+with `http://` or `https://`. For a private bucket on Amazon S3, or on a
+store that signs requests the same way, add `--sign-in` to `serve`,
+`index` and `node`: each machine then reads it with its own key, and no
+key is given to the swarm ([docs/USAGE.md](docs/USAGE.md), section 3).
+Mind that a node hands what it has read to anyone who can reach it.
 
 ## What was measured
 
@@ -319,7 +376,7 @@ they read, which is what ChorusDB already passes between nodes.
 | Versioned: a question asked at `/v/<number>/` reads exactly one version, whatever is published meanwhile | A database with transactions. One coordinator orders changes to whole files. |
 | Faster for the second reader than for the first | Faster for a reader alone, or when the data is already next door |
 | Open for reading by anyone who can reach a node | A place for private data (not yet) |
-| Able to sit in front of files you already serve over `http://` or `https://` | Able to read a private bucket yet: it cannot sign in |
+| Able to sit in front of files you already have on a web server or in a bucket, a private one included | A gatekeeper for a private bucket: whoever can reach a node can read what it has fetched |
 | Built on five outside libraries, and what they bring with them: three for cryptography (BLAKE3, Ed25519 and `rustls` for `https://`), one that finds the machine's trusted certificates (`rustls-native-certs`) and one that reads the XML list a bucket answers with (`roxmltree`) | Built on BitTorrent, libp2p, Arrow or Parquet libraries. The format, protocol and cache are its own. |
 
 ## Limits today
@@ -335,22 +392,31 @@ they read, which is what ChorusDB already passes between nodes.
 - **A small change can cost a whole file.** Deleting one row from a
   Parquet file re-sends nearly all of that file, because the file's bytes
   shift ([docs/DESIGN.md](docs/DESIGN.md), C11).
-- **One coordinator and one origin.** While the coordinator is stopped,
-  no question can start at `/latest` and no change can be published.
-  While the origin is stopped, a block that no node has kept cannot be
-  read.
+- **One coordinator and one origin.** While they are stopped or out of
+  reach, no change can be published, a block that no node in reach has
+  kept cannot be read, and a node that has never joined cannot start.
+  Nodes read on from each other, but `/latest/` answers only where the
+  node was started with `--keep-reading`, and may then be behind.
+- **Nodes find each other through the main system.** While it is out, a
+  node knows the others it was told of before, at the addresses they had
+  then or have told it since. If all of them get a new address at the
+  same time, they do not find each other until it is back.
 - **Nothing is ever erased.** The serving machine keeps every version
   for good. The one exception: with files left at a web address, a file
   overwritten there takes its old version with it.
+- **A file handed over is not stored for good.** It is there while some
+  node keeps it in its cache. To keep it, publish it.
 - **A node reads only the versions it has seen.** `/v/<number>/` works
   for the current version and for each version the node read while that
   version was current. A node that joined or restarted later answers
   "this node does not know that version" (an `s3://` pattern finds no
   files there), although the serving machine still holds the blocks.
-- **Files left at a web address must be readable without signing in.**
-  `http://` and `https://` both work; private buckets do not yet.
-  `https://` was tested against servers on one machine (two different
-  TLS implementations), not yet against a cloud provider's bucket.
+- **Buckets were tested on one machine only.** `https://` against two
+  different TLS implementations, and private buckets against an S3 server
+  made by others and against Amazon's published examples. Neither has
+  been run against a cloud provider's bucket yet. Signing in works the
+  way S3 does it and in no other way, and the key must be in the
+  environment or in `~/.aws/credentials`.
 - **You build it from source**, with Rust and a C compiler. There are
   no packages yet.
 - **Linux only so far.** It was built and tested on Linux. macOS is
@@ -378,7 +444,7 @@ they read, which is what ChorusDB already passes between nodes.
 | `crates/chorusdb` | The `chorusdb` program and the HTTP and S3-style door |
 | `crates/engine`, `crates/experiments` | The first prototype's tiny query engine and the simulated experiments |
 | `python` | The Python helper |
-| `examples` | Checks with real DuckDB and Polars: loading, 22 questions with joins, patterns, a group of agents |
+| `examples` | Checks with real DuckDB and Polars: loading, 22 questions with joins, patterns, a private bucket, passing a file to a neighbour, going on without the main system, a group of agents |
 | `benchmarks` | The standard workloads and how to run them again |
 | `results` | The raw result files behind every chart |
 

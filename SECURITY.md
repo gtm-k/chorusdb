@@ -12,8 +12,11 @@ you trust.
 | Can anyone make my node follow a version the serving program did not sign? | **No.** The current version is a small record signed with the swarm's key, and a node never goes back to an older one. |
 | Can a stranger change the data? | **No**, unless the operator starts `chorusdb serve --open`. Every change must be signed by a writer the operator allowed. |
 | Can a stranger read the data? | **Yes**, if they can reach a node or the serving program. Reading has no logins. |
+| Does a private bucket stay private behind a swarm? | **No.** Whoever can reach a node can read what that node fetched, with or without a key to the bucket. The keys themselves stay on each machine (section 3). |
+| Can anyone put files into my node? | **Only programs on the same machine.** What they hand over is in no version, and readers find it only by its hash (section 3). |
 | Is anything encrypted on the network? | **Almost nothing.** Only a node's reads from an `https://` address the files were left at (section 3). Between ChorusDB's own programs, and between a node and DuckDB, nothing is. |
 | Can a misbehaving node waste other nodes' time? | **Yes.** It cannot make them wrong, only slower. |
+| Can I be given old data without noticing? | **Only if you allow it.** A node started with `--keep-reading` goes on with the newest version it knows while the main system cannot be reached, and marks those answers (section 1). |
 
 Put together: ChorusDB protects what the data **is** and who may
 **change** it. It does not protect who may **read** it. Keep it on a
@@ -37,6 +40,17 @@ swarm key ─▶ signature on the current version ─▶ name of the list of fil
 - One version covers every file. A query that reads through
   `/v/<number>/…` sees exactly that version, however many changes are
   published while it runs.
+- An answer from `/latest/` is from the newest version there was when the
+  question was asked. Only the serving program can vouch for that. While it
+  cannot be reached, a node answers `/latest/` with an error. It does the
+  same if the serving program names an older version than the node goes by,
+  which happens when its folder was put back to an older state.
+- **The exception is `--keep-reading`.** Such a node then answers with the
+  newest version it knows, and adds the header `Chorusdb-Unconfirmed`. The
+  data is still signed and checked, and the node never goes back to an
+  older version than it has answered with. But whoever can keep a node from
+  reaching the serving program can keep it from learning that there is a
+  newer version. DuckDB and Polars do not show the header.
 
 The checking code is the crate `chorusdb-core`. It does no input or
 output and depends only on `blake3` and `ed25519-dalek`.
@@ -104,6 +118,31 @@ So a signature is good for one request in one swarm:
   node's peer port or the origin can fetch any block of any version. A
   node's HTTP address listens on `127.0.0.1` unless told otherwise. The
   peer ports and the serving program listen on all addresses.
+- **Files handed over** (`chorusdb hand`). A node takes files from
+  programs on its own machine, without a key: any user of that machine can
+  do it. It refuses requests from other addresses, also when `--http` lets
+  others read. A web page open in a browser on that machine cannot do it
+  either: the browser asks the node first, and the node does not agree; and
+  it refuses what was sent to a host name other than `localhost`, because a
+  page can have its own name lead there. A program that passes requests on from
+  elsewhere (a reverse proxy, a tunnel) counts as being on the machine: do
+  not let one pass on `PUT`.
+  - *What it can do:* fill the node's cache, where older blocks then go.
+    Very many tiny files also take some memory, in the node and in the
+    serving program: that is not limited. It changes no version, writes nothing to the origin and
+    cannot replace what a name stands for: a node works out every name
+    from the bytes it received.
+  - *What a reader can rely on:* the address of a file contains the hash
+    of its list of blocks. The reader gets exactly the file that was
+    handed over, or an error. It is not signed. Whether to trust what is
+    in it depends on who gave you the address.
+  - *What is not sent:* `chorusdb hand` and the Python helper refuse files
+    in a store's folder, where the swarm's key lies, also through a link.
+    The node itself sees only bytes: a program that sends it such a file by
+    other means is not stopped.
+  - *Who can read it:* whoever can reach a node and knows the address. No
+    list shows it, but the hash crosses the network unencrypted, so an
+    address is not a password.
 - **No encryption in transit.** Blocks and messages cross the network in
   the clear. Wrong bytes are caught by the checks above. Eavesdropping
   is not prevented.
@@ -111,6 +150,22 @@ So a signature is good for one request in one swarm:
   it holds blocks it does not hold, or stop answering. Other nodes then
   lose time: they ask it, get nothing or a block that fails its check,
   and ask elsewhere. They never use wrong data.
+- **A node says itself where it is, and is believed.** One that has moved
+  tells the serving program and, while that cannot be reached, the other
+  nodes. Nothing proves that it is that node. So whoever can reach the
+  serving program, or a node, can give it a wrong address for another
+  node. Messages for that node can then get lost until it says again where
+  it is, which it does when it gets no answers. This cannot make anyone
+  accept wrong bytes or an unsigned version.
+- **The serving program hands out the list of nodes**, with their
+  addresses, to anyone who asks, so that nodes can find each other
+  without it later. A node keeps that list in its cache folder.
+- **The cache folder is not trusted.** What a node wrote down there about
+  the version (`heads`, `swarm`) counts only with the swarm's signature,
+  and every block is checked again when it is read. Someone who can write
+  to that folder can put back an older state of it. A node that then starts
+  while the serving program is out goes by that older version until it
+  hears of a newer one.
 - **Asking what the origin holds is open.** The message a writer uses to
   learn which blocks are missing (`Check`) needs no signature, so anyone
   who knows a block's name can learn whether the origin has it.
@@ -176,7 +231,7 @@ What is different:
   be made to send requests to an address of that program's choosing.
   The requests are plain `GET`s for files, and nothing the node holds is
   sent with them. A node's own `--source` overrides the address it is
-  told.
+  told. (For a node that signs in, see "Private buckets" below.)
 - **The version is signed when the lists are there, not the blocks.**
   With an origin of its own, a version is signed only once the origin
   holds every block. Here nobody checks the files again after indexing,
@@ -186,6 +241,37 @@ What is different:
   fetching when it is not, and other nodes are then told "busy" and wait
   for a neighbour. They lose time, as with any node that does not
   deliver. A node that has nowhere else to get a block is never refused.
+
+### Private buckets (`--sign-in`)
+
+The files can be in a bucket that answers only signed requests. What
+that protects, and what it does not:
+
+- **The bucket no longer decides who reads.** Every node hands the
+  blocks it holds to whoever asks, and so does everything else in this
+  section. A person without a key to the bucket can read from a node
+  what the node has read. Use this only where everyone who can reach
+  the swarm may see the files.
+- **Keys stay on the machine they belong to.** The swarm tells its nodes
+  that signing in is needed, and the region, and nothing else. The
+  serving program has no key, asks for none, and stores none. A node
+  shows where its key is kept (the environment, or which file), never
+  the key.
+- **The secret half of a key is never sent.** A request carries the id
+  and a signature made with the secret. The signature is for that
+  request to that host, and a store accepts it for some minutes. A key
+  that runs out comes with a session token, and that token is sent. Over
+  `http://`, someone on the path can see the id, the token and the files.
+- **A machine's key is used only where its owner said so.** Without
+  `--sign-in`, a node or `index` that is told to sign in stops and says
+  so. With it, the key is used at the address the serving program names,
+  so a dishonest one could have a node ask another bucket that the same
+  key opens. It would not get those files: it would have to know their
+  hashes already for the node to accept and pass on a block. `--source`
+  together with `--sign-in` fixes the address on the node's side.
+  A key that can read this one folder and nothing else is better still.
+- **Signed requests are not redirected.** If the server points
+  elsewhere, the request ends there with a message.
 
 ## 4. Where the keys are
 
@@ -207,6 +293,11 @@ TLS, used only to read files left at an `https://` address, is the crate
 list of trusted certificate authorities is read by
 `rustls-native-certs`. These are in the program `chorusdb` only. The
 checking code (`chorusdb-core`) uses none of them.
+
+Requests to a private bucket are signed with HMAC-SHA-256 as Amazon
+describes it ("AWS Signature Version 4"). The hashing is AWS-LC's,
+reached through `rustls`; what is written here is the text that is
+hashed.
 
 There is no other cryptography in the project.
 

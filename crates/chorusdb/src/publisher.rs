@@ -24,6 +24,11 @@
 //! for a new version with it (`chorusdb_core::writer`). Looking — the head,
 //! the list of files, what the origin lacks — needs no key.
 //!
+//! A publisher that is told of a node on its own machine ([`Target::near`])
+//! gives that node every blob it uploads ([`crate::hand`]), before it asks
+//! for the new version: whoever then reads the version can have the new
+//! blocks from there and need not wait for the origin.
+//!
 //! In a swarm whose files stay at a web address (`crate::source`) the
 //! same steps send only the lists that describe the files ([`index`]):
 //! the publisher was handed no blocks, so it has none to send.
@@ -45,6 +50,7 @@ use chorusdb_net::tcp::{self, Setup};
 use chorusdb_net::{Message, Micros, Net, Node, NodeId, SECOND};
 use chorusdb_node::cluster::{COORDINATOR, ORIGIN};
 
+use crate::hand::{Handed, Handing, Near};
 use crate::publish::{check_catalog_size, listed, scan_dir, scan_files, RereadError, Scanned};
 
 /// Most blobs on their way to the origin at once.
@@ -108,6 +114,8 @@ pub struct Outcome {
     pub retries: u32,
     /// The files of `version`.
     pub catalog: Catalog,
+    /// What was also handed to the node on this machine, if there is one.
+    pub handed: Option<Handed>,
 }
 
 /// Why a publish failed.
@@ -280,6 +288,8 @@ pub struct Publisher {
     /// Bytes of the catalogs made for attempts that someone else beat.
     lost_bytes: u64,
     heard_at: Micros,
+    /// The node on this machine, which gets what the origin gets.
+    handing: Option<Handing>,
     done: Sender<Result<Outcome, PublishError>>,
 }
 
@@ -321,8 +331,15 @@ impl Publisher {
             retries: 0,
             lost_bytes: 0,
             heard_at: 0,
+            handing: None,
             done,
         }
+    }
+
+    /// Give every blob that is uploaded to the node on this machine too.
+    pub fn handing_to(mut self, near: Option<Near>) -> Publisher {
+        self.handing = near.map(Handing::to);
+        self
     }
 
     /// Sign every upload and every request for a new version with
@@ -383,6 +400,7 @@ impl Publisher {
             files: std::mem::take(&mut self.report),
             retries: self.retries,
             catalog,
+            handed: self.handing.take().map(Handing::finish),
         }));
     }
 
@@ -465,6 +483,9 @@ impl Publisher {
             match self.read(&name) {
                 Ok(blob) => {
                     self.in_flight += 1;
+                    if let Some(handing) = &mut self.handing {
+                        handing.give(&blob);
+                    }
                     let by = self.writer.as_ref().map(|writer| writer.sign_upload(&self.key, &blob.name()));
                     net.send(self.origin, Message::Put { bytes: blob.share(), by });
                 }
@@ -476,6 +497,9 @@ impl Publisher {
                 // Only the origin's copy needed repair. Do not make a
                 // new version or risk overwriting a concurrent change.
                 return self.succeed(self.base, false, self.next_files.clone());
+            }
+            if let Some(handing) = &mut self.handing {
+                handing.flush();
             }
             self.step = Step::Committing;
             let manifest = self.next.name();
@@ -590,15 +614,19 @@ pub struct Target {
     /// The writer's own key. `None`: unsigned, which only a swarm open to
     /// anyone accepts (and which is enough for a dry run or a listing).
     pub writer: Option<Signer>,
+    /// The node on this machine, if it is to have what the origin is sent.
+    /// It must be one of the same swarm to be of use to anyone.
+    pub near: Option<Near>,
 }
 
 /// Join the swarm at `target`, do `job`, leave.
 fn run(scanned: Scanned, job: Job, dry_run: bool, target: Target) -> Result<Outcome, PublishError> {
-    let Target { join, key, writer } = target;
+    let Target { join, key, writer, near } = target;
+    let near = near.filter(|_| !dry_run);
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     let (id, book) = Remote::join(join, listener.local_addr()?.port())?;
     let (done, outcome) = mpsc::channel();
-    let node = Publisher::new(scanned, job, dry_run, key, ORIGIN, COORDINATOR, done).signing(writer);
+    let node = Publisher::new(scanned, job, dry_run, key, ORIGIN, COORDINATOR, done).signing(writer).handing_to(near);
     let setup = Setup { id, listener, book: Arc::new(book), link: None, registry: None };
     let endpoint = tcp::start(Box::new(node), setup)?;
     let result = outcome.recv().unwrap_or(Err(PublishError::Silent));
@@ -702,7 +730,7 @@ pub fn index(scanned: Scanned, which: Indexed, target: Target, dry_run: bool) ->
     // Which of the files are new and which take another's place is read
     // off the current version. If that changes before this change is in,
     // the coordinator says so and nothing is changed.
-    let look = Target { join: target.join, key: target.key, writer: None };
+    let look = Target { join: target.join, key: target.key, writer: None, near: None };
     let current = run(listed(Vec::new())?, Job::Changes(Vec::new()), true, look)?.catalog;
     let changes = scanned
         .files

@@ -5,13 +5,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use chorusdb::hand::{Near, USUAL_NODE};
+use chorusdb::kept::Kept;
 use chorusdb::local::{self, Options};
 use chorusdb::node::{self, NodeOptions};
 use chorusdb::publish::{publish_dir, BLOCK_SIZE};
 use chorusdb::publisher::{self, Edit, Indexed, Kind, Outcome, Target};
 use chorusdb::serve::{self, ServeOptions};
-use chorusdb::web::{Address, Fetcher};
-use chorusdb::{hex32, parse_hex32, source, writers};
+use chorusdb::source::{self, Note};
+use chorusdb::web::{Address, Fetcher, Site, WebError};
+use chorusdb::{hex32, parse_hex32, writers};
 use chorusdb_core::files::valid_path;
 use chorusdb_core::{PublicKey, Signer, Writers};
 use chorusdb_net::registry;
@@ -23,7 +26,7 @@ chorusdb: serve files to DuckDB, Polars or anything that reads HTTP byte ranges
 Across machines (or several programs on one machine):
 
   chorusdb serve [<folder>] --store DIR [--listen HOST:PORT] [--open]
-                [--origin-mbit R] [--origin-delay-ms D] [--source URL]
+                [--origin-mbit R] [--origin-delay-ms D] [--source URL [--sign-in]]
 
     The always-on side: the origin and the coordinator. Keeps the signing
     key, the current head and every block in DIR. With <folder>, publishes
@@ -34,8 +37,8 @@ Across machines (or several programs on one machine):
     --open takes them from anyone who can reach it.
 
   chorusdb node --join HOST:PORT --key KEY [--http HOST:PORT] [--cache DIR]
-               [--cache-mb M] [--listen HOST:PORT] [--no-sharing]
-               [--source URL]
+               [--cache-mb M] [--listen HOST:PORT] [--no-sharing] [--keep-reading]
+               [--source URL] [--sign-in [--region R]]
 
     A node, on each machine that reads. Joins the swarm served at
     HOST:PORT and answers readers on --http (default 127.0.0.1:7979):
@@ -54,7 +57,15 @@ Across machines (or several programs on one machine):
     blocks it holds to other nodes on --listen (default: any free port).
     In a swarm whose files stay at a web address (below), --source URL
     makes this node read them from another address that holds the same
-    files.
+    files, and --sign-in lets it read a private bucket with this
+    machine's own key.
+
+    If the machine at --join goes out, nodes go on: they read /v/<number>/
+    and what was handed over (below) from each other, and with --cache they
+    can even be started again meanwhile. /latest/ then says that it cannot
+    be told which version is the newest. With --keep-reading it goes on
+    answering instead, with the newest version this node knows, and marks
+    those answers with the header Chorusdb-Unconfirmed.
 
   chorusdb publish <folder> --join HOST:PORT --key KEY [--dry-run]
 
@@ -81,10 +92,35 @@ Across machines (or several programs on one machine):
   --dry-run sends nothing and changes nothing: it says what would change
   and how much would be sent.
 
+  If a node of the same swarm runs on this machine, publish, add and
+  replace give it the new blocks as well, so that nodes nearby can read
+  the new version from it instead of from the origin. They look for it at
+  127.0.0.1:7979; --node HOST:PORT names another address, --no-node
+  leaves it out.
+
+Handing a file to other nodes without publishing it:
+
+  chorusdb hand <file>... [--as NAME] [--node HOST:PORT]
+
+    Give a file to the node on this machine (default 127.0.0.1:7979) and
+    print an address for it, /file/<hash>/<name>. Pass that on. On any
+    machine with a node of the same swarm, it is read from that node:
+
+      SELECT * FROM 'http://127.0.0.1:7979/file/<hash>/<name>';
+
+    The bytes come straight from this machine's node (or from one that has
+    read them since) and are checked: the address names exactly this file.
+    Nothing is sent to the origin and no version is made, so no writer's
+    key is needed, and nobody has signed the file: trust the address as far
+    as you trust who gave it to you. The file is there while a node keeps
+    it. To keep it for good, publish it with `chorusdb add`.
+    Works without this program too:
+      curl -T <file> http://127.0.0.1:7979/hand/<name>
+
 Files that stay where they already are (a bucket or a web server):
 
   chorusdb serve --store DIR --source https://HOST[:PORT]/FOLDER/ [--source-mbit R]
-                [--listen ...]
+                [--sign-in [--region R]] [--listen ...]
 
     A swarm that copies nothing: the files stay at the web address, and
     DIR keeps only the lists that describe them. Every node that joins is
@@ -99,8 +135,9 @@ Files that stay where they already are (a bucket or a web server):
     cross a slow link twice. Leave it out for an address that is not the
     slow part (0 forgets a number given before).
 
-  chorusdb index <path>... --join HOST:PORT --key KEY [--dry-run]
+  chorusdb index <path>... --join HOST:PORT --key KEY [--dry-run] [--sign-in]
   chorusdb index --all [--bucket URL] --join HOST:PORT --key KEY [--dry-run]
+                [--sign-in]
 
     Read files at the swarm's web address once and make them (as they
     are now) part of the next version. Only their lists are sent. With
@@ -116,7 +153,22 @@ Files that stay where they already are (a bucket or a web server):
     rm and ls work as in any swarm. The address starts with http:// or
     https://. An https:// server must show a certificate this machine
     trusts (SSL_CERT_FILE names a certificate authority of your own).
-    There is no signing in: private buckets cannot be read.
+
+  Private buckets (S3 and stores that sign requests the same way):
+
+    Start `chorusdb serve` with --sign-in, and also each `chorusdb node`
+    and `chorusdb index`. Each machine then signs its requests with its own
+    key, from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (with
+    AWS_SESSION_TOKEN for a key that runs out), else from
+    ~/.aws/credentials. No key is ever sent to the swarm. The region is
+    read from the address or AWS_REGION, or named with --region.
+    A key that may only read is enough, and is what to use.
+
+    What a node has read, it hands to anyone who can reach it: the
+    bucket's own rules no longer apply to those blocks. Run such a swarm
+    where everyone who can reach it may see the files.
+
+    DIR remembers --sign-in for the address; --no-sign-in forgets it.
 
 Who may change a swarm:
 
@@ -158,6 +210,8 @@ Reading is open: anyone who can reach `chorusdb serve` or a node can read
 every file and can join as a node. Only changing needs a key. See
 SECURITY.md.
 ";
+
+const JOIN_NEEDED: &str = "--join HOST:PORT is needed: `chorusdb serve` prints it";
 
 /// The arguments after the command, taken apart as they are asked for.
 struct Args {
@@ -210,7 +264,7 @@ impl Args {
     fn swarm(&mut self) -> Result<(SocketAddr, PublicKey), String> {
         let join = match self.value("--join")? {
             Some(text) => args_address("--join", &text)?,
-            None => return Err("--join HOST:PORT is needed: `chorusdb serve` prints it".into()),
+            None => return Err(JOIN_NEEDED.into()),
         };
         Ok((join, self.key()?))
     }
@@ -235,7 +289,31 @@ impl Args {
     /// The swarm to change, and the key to sign the change with.
     fn target(&mut self) -> Result<Target, String> {
         let (join, key) = self.swarm()?;
-        Ok(Target { join, key, writer: self.writer()? })
+        Ok(Target { join, key, writer: self.writer()?, near: None })
+    }
+
+    /// The node on this machine that new blocks are given to as well: the
+    /// one `--node` names, else the one at the usual address if there is
+    /// one of the swarm `key` there. None with `--no-node`.
+    fn near(&mut self, key: PublicKey) -> Result<Option<Near>, String> {
+        let named = self.value("--node")?;
+        if self.flag("--no-node") {
+            return if named.is_some() { Err("--node or --no-node: not both".into()) } else { Ok(None) };
+        }
+        let Some(text) = named else {
+            // Nobody asked for it: whatever answers there may be something else.
+            let usual = USUAL_NODE.parse().map_err(|_| "no usual address")?;
+            return Ok(Near::at(usual).ok().filter(|near| near.swarm == key));
+        };
+        let near = node_at("--node", &text)?;
+        if near.swarm != key {
+            return Err(format!(
+                "the node at {} is in another swarm (its key is {})",
+                near.addr(),
+                hex32(&near.swarm.0)
+            ));
+        }
+        Ok(Some(near))
     }
 
     /// The folder `chorusdb serve` keeps its things in.
@@ -263,6 +341,11 @@ impl Args {
         }
     }
 
+    /// Whether to sign in to a private bucket, and for which region.
+    fn sign_in(&mut self) -> Result<(bool, Option<String>), String> {
+        Ok((self.flag("--sign-in"), self.value("--region")?))
+    }
+
     fn origin_link(&mut self) -> Result<Option<Link>, String> {
         let (mbit, delay_ms) = (self.number("--origin-mbit", 0)?, self.number("--origin-delay-ms", 0)?);
         Ok((mbit > 0 || delay_ms > 0).then(|| Link { delay: Duration::from_millis(delay_ms), rate: mbit * 125_000 }))
@@ -286,6 +369,13 @@ fn run_serve(mut args: Args) -> Result<(), String> {
         Some(text) => Some(text.parse::<u64>().map_err(|_| "--source-mbit needs a number".to_string())?),
         None => None,
     };
+    let (sign_in, region) = args.sign_in()?;
+    let sign_in = match (sign_in, args.flag("--no-sign-in")) {
+        (true, true) => return Err("--sign-in or --no-sign-in: not both".into()),
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+    };
     let folder = args.folder()?;
     let options = ServeOptions {
         store: PathBuf::from(&store),
@@ -296,6 +386,8 @@ fn run_serve(mut args: Args) -> Result<(), String> {
         open,
         source,
         source_mbit,
+        sign_in,
+        region,
     };
     let serving = serve::start(&options).map_err(|e| format!("cannot serve: {e}"))?;
     let key = hex32(&serving.key.0);
@@ -308,6 +400,10 @@ fn run_serve(mut args: Args) -> Result<(), String> {
                 serving.source_mbit
             );
         }
+    }
+    if serving.sign_in {
+        println!("that address is a private bucket: each node signs in there with a key of its own");
+        println!("whoever can reach a node can read what it has fetched, with or without a key to the bucket");
     }
     if let Some(scan) = serving.scan {
         println!(
@@ -330,12 +426,13 @@ fn run_serve(mut args: Args) -> Result<(), String> {
     }
     println!();
     println!("To add a node on this machine:");
-    println!("  chorusdb node --join {} --key {key}", serving.join_here());
+    let sign_in = if serving.sign_in { " --sign-in" } else { "" };
+    println!("  chorusdb node --join {} --key {key}{sign_in}", serving.join_here());
     println!("On another machine, put this machine's address in place of the host.");
     if let Some(address) = &serving.source {
         println!();
         println!("To take in the files at {address} (all of them, or name some):");
-        println!("  chorusdb index --all --join {} --key {key}", serving.join_here());
+        println!("  chorusdb index --all --join {} --key {key}{sign_in}", serving.join_here());
     }
     if allowed.is_some() {
         println!();
@@ -347,21 +444,35 @@ fn run_serve(mut args: Args) -> Result<(), String> {
 }
 
 fn run_node(mut args: Args) -> Result<(), String> {
-    let (join, key) = args.swarm()?;
+    let join = args.value("--join")?.ok_or(JOIN_NEEDED)?;
+    let key = args.key()?;
+    let cache = args.value("--cache")?.map(PathBuf::from);
+    // Where names are looked up may be as far away as the main system: then
+    // the address it had last time will do.
+    let last = || cache.as_ref().and_then(|dir| Kept::load(dir, &key)?.join);
+    let join = args_address("--join", &join).or_else(|e| last().ok_or(e))?;
     let mut options = NodeOptions::new(join, key);
     options.http = args.address("--http", "127.0.0.1:7979")?;
     options.listen = args.address("--listen", "0.0.0.0:0")?;
-    options.cache = args.value("--cache")?.map(PathBuf::from);
+    options.cache = cache;
+    options.keep_reading = args.flag("--keep-reading");
     options.cache_bytes = args.number("--cache-mb", 1024)? << 20;
     options.sharing = !args.flag("--no-sharing");
     options.source = args.value("--source")?;
+    (options.sign_in, options.region) = args.sign_in()?;
     if let Some(extra) = args.folder()? {
         return Err(format!("unexpected argument {extra:?}"));
     }
     let node = node::start(&options).map_err(|e| format!("cannot start: {e}"))?;
     println!("node: {}", node.id);
+    if let Some(alone) = &node.alone {
+        println!("main system: {alone}");
+    }
     if let Some(address) = &node.source {
         println!("files are read from: {address}");
+    }
+    if let Some(kept) = &node.key_from {
+        println!("signing in with the key from: {kept}");
     }
     println!("listening for other nodes on: {}", node.listen);
     if let Some(dir) = &options.cache {
@@ -377,6 +488,14 @@ fn args_address(name: &str, text: &str) -> Result<SocketAddr, String> {
         .ok()
         .and_then(|mut found| found.next())
         .ok_or(format!("{name}: {text:?} is not an address (HOST:PORT)"))
+}
+
+/// The node that answers at the address in `text`.
+fn node_at(name: &str, text: &str) -> Result<Near, String> {
+    let address = args_address(name, text)?;
+    Near::at(address).map_err(|e| {
+        format!("no node takes files at {address}: {e}. Is `chorusdb node` running on this machine? {name} says where")
+    })
 }
 
 /// Most files named one by one in a report; the rest are counted.
@@ -432,13 +551,26 @@ fn report(outcome: &Outcome, what: &str) {
         outcome.uploaded_blobs, outcome.total_blobs, outcome.uploaded_bytes, outcome.total_bytes
     );
     report_as(outcome, what, "published", &sent);
+    let Some(handed) = &outcome.handed else { return };
+    if handed.blobs > 0 {
+        println!(
+            "  also handed {} blocks ({} bytes) to the node on this machine ({}): other nodes can read them there",
+            handed.blobs, handed.bytes, handed.node
+        );
+    }
+    if handed.left_out > 0 {
+        println!("  {} blocks were too much for that node: other nodes get them from the origin", handed.left_out);
+    }
+    if let Some(why) = &handed.problem {
+        println!("  the node at {} took no more: {why}. The version is complete without it", handed.node);
+    }
 }
 
 /// Refuse to send file data to a swarm that reads its files from a web
 /// address: nodes would look for the blocks there and not find them.
 fn files_go_to_the_swarm(join: SocketAddr, verb: &str) -> Result<(), String> {
-    match registry::note(join) {
-        Ok(Some(address)) => Err(format!(
+    match registry::note(join).ok().flatten().as_deref().and_then(Note::read) {
+        Some(Note { address, .. }) => Err(format!(
             "this swarm reads its files from {address} and keeps no file data itself, so `{verb}` has nowhere \
              to put one. Put the file at that address, then run `chorusdb index <its path>`"
         )),
@@ -454,15 +586,20 @@ fn run_index(mut args: Args) -> Result<(), String> {
     let all = args.flag("--all");
     let bucket = args.value("--bucket")?;
     let other = args.value("--source")?;
+    let (sign_in, region) = args.sign_in()?;
     let named = args.plain()?;
 
-    let swarm_reads =
-        registry::note(target.join).map_err(|e| format!("cannot reach the swarm at {}: {e}", target.join))?.ok_or(
+    let note = registry::note(target.join)
+        .map_err(|e| format!("cannot reach the swarm at {}: {e}", target.join))?
+        .as_deref()
+        .and_then(Note::read)
+        .ok_or(
             "this swarm keeps its files' data itself: there is no web address to index. \
              Use publish, add or replace (or start it with `chorusdb serve --source URL`)",
         )?;
-    let said = source::told(&swarm_reads).0.unwrap_or_default();
-    let address = Address::parse(other.as_deref().unwrap_or(said))?;
+    let address = Address::parse(other.as_deref().unwrap_or(&note.address))?;
+    let sign_in = node::sign_in_at(&address, sign_in, region.as_deref(), &note, other.is_some())?;
+    let site = Site { address: address.clone(), sign_in };
 
     let (files, which) = match (all, named.is_empty()) {
         (true, false) => return Err("name the files, or say --all for every file there: not both".into()),
@@ -478,8 +615,13 @@ fn run_index(mut args: Args) -> Result<(), String> {
                 Some(text) => Address::parse(text)?,
                 None => address.clone(),
             };
-            let listed = Fetcher::new(address.clone()).list(&bucket).map_err(|e| {
-                format!("cannot list the files at {address}: {e}. Name the files to index instead of --all")
+            let listed = Fetcher::new(site.clone()).list(&bucket).map_err(|e| {
+                let hint = match e {
+                    // Naming the files would not help.
+                    WebError::SignIn(_) | WebError::Status { reason: Some(_), .. } => "",
+                    _ => ". Name the files to index instead of --all",
+                };
+                format!("cannot list the files at {address}: {e}{hint}")
             })?;
             let mut files = Vec::with_capacity(listed.len());
             for (path, size) in listed {
@@ -495,7 +637,7 @@ fn run_index(mut args: Args) -> Result<(), String> {
 
     println!("reading {} files at {address}", files.len());
     let count = std::sync::atomic::AtomicUsize::new(0);
-    let scanned = source::scan_index(&address, files, BLOCK_SIZE, &|path, len| {
+    let scanned = source::scan_index(site, files, BLOCK_SIZE, &|path, len| {
         if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LISTED {
             println!("  read {path} ({len} bytes)");
         }
@@ -505,15 +647,46 @@ fn run_index(mut args: Args) -> Result<(), String> {
 
     let outcome = publisher::index(scanned, which, target, dry_run).map_err(|e| format!("nothing changed: {e}"))?;
     let sent = format!(
-        "{} lists ({} bytes); no file data: the files stay at {swarm_reads}",
-        outcome.uploaded_blobs, outcome.uploaded_bytes
+        "{} lists ({} bytes); no file data: the files stay at {}",
+        outcome.uploaded_blobs, outcome.uploaded_bytes, note.address
     );
     report_as(&outcome, "an index of these files as they are", "indexed as", &sent);
     Ok(())
 }
 
+fn run_hand(mut args: Args) -> Result<(), String> {
+    let mut near = node_at("--node", &args.value("--node")?.unwrap_or_else(|| USUAL_NODE.to_string()))?;
+    let place = args.value("--as")?;
+    let named = args.plain()?;
+    if named.is_empty() {
+        return Err("which file?".into());
+    }
+    let only = named.len() == 1;
+    let files = named.into_iter().map(PathBuf::from).map(|file| {
+        let name = path_in_version(&file, place.as_deref(), only)?;
+        Ok((file, name))
+    });
+    let files = files.collect::<Result<Vec<_>, String>>()?;
+    // Each file could fit and still drive out the one before it, whose
+    // address was printed already.
+    let together: u64 = files.iter().filter_map(|(file, _)| std::fs::metadata(file).ok()).map(|meta| meta.len()).sum();
+    if files.len() > 1 && together > near.takes {
+        return Err(format!(
+            "nothing is handed over: the files have {together} bytes together, and this node takes at most {} at a \
+             time (half of what it may keep: --cache-mb on `chorusdb node`)",
+            near.takes
+        ));
+    }
+    for (file, name) in files {
+        let address = near.file(&file, &name).map_err(|e| format!("{} is not handed over: {e}", file.display()))?;
+        println!("{address}");
+    }
+    Ok(())
+}
+
 fn run_publish(mut args: Args) -> Result<(), String> {
-    let target = args.target()?;
+    let mut target = args.target()?;
+    target.near = args.near(target.key)?;
     let dry_run = args.flag("--dry-run");
     let folder = args.folder()?.ok_or("which folder?")?;
     files_go_to_the_swarm(target.join, "publish")?;
@@ -550,7 +723,10 @@ fn path_in_version(file: &std::path::Path, place: Option<&str>, only: bool) -> R
 }
 
 fn run_change(verb: Verb, mut args: Args) -> Result<(), String> {
-    let target = args.target()?;
+    let mut target = args.target()?;
+    if verb != Verb::Remove {
+        target.near = args.near(target.key)?;
+    }
     let dry_run = args.flag("--dry-run");
     let place = args.value("--as")?;
     let named = args.plain()?;
@@ -593,7 +769,7 @@ fn run_ls(mut args: Args) -> Result<(), String> {
         return Err(format!("unexpected argument {extra:?}"));
     }
     // No change at all: the outcome holds the current version's files.
-    let target = Target { join, key, writer: None };
+    let target = Target { join, key, writer: None, near: None };
     let outcome = publisher::change(&[], target, BLOCK_SIZE, true).map_err(|e| format!("cannot list: {e}"))?;
     let files = outcome.catalog.files();
     let bytes: u64 = files.iter().map(|file| file.len).sum();
@@ -743,6 +919,7 @@ fn main() -> ExitCode {
         Some("rm") => run_change(Verb::Remove, rest),
         Some("ls") => run_ls(rest),
         Some("index") => run_index(rest),
+        Some("hand") => run_hand(rest),
         Some("keygen") => run_keygen(rest),
         Some("allow") => run_allow(rest),
         Some("deny") => run_deny(rest),

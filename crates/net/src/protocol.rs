@@ -67,7 +67,9 @@ pub struct SourceEntry {
 pub enum Message {
     /// client -> coordinator: register as a member.
     Join,
-    /// coordinator -> client: the current head and some other members.
+    /// coordinator -> client: the current head and some other members. If
+    /// the client itself is among them, it had been counted as gone though it
+    /// was there, and what it holds has been forgotten.
     Welcome { head: SignedHead, peers: Vec<NodeId> },
     /// client -> coordinator: what is the head? (pull check)
     GetHead,

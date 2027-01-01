@@ -70,6 +70,13 @@ jobs:
         run: python3 examples/load/check.py --chorusdb target/release/chorusdb
       - name: File lists and s3:// patterns
         run: python3 examples/patterns/check.py --chorusdb target/release/chorusdb
+      - name: A private bucket that checks every signature
+        run: python3 examples/private/check.py --chorusdb target/release/chorusdb
+      - name: A new file passed on, with the main system far away
+        run: python3 examples/handover/check.py --chorusdb target/release/chorusdb
+      - name: Killed, frozen and cut off, with and without the main system
+        # (Links are cut in a network of its own, which needs root.)
+        run: sudo env "PATH=$PATH" python3 examples/alone/chaos.py --chorusdb target/release/chorusdb --seed 1
       - name: The Python helper
         run: python3 python/check.py --chorusdb target/release/chorusdb
       - name: The Python helper installs the way the README says
